@@ -171,7 +171,16 @@ export function CustomVoiceModal({
         setIsPlayingTest(true);
       }
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Failed to preview custom voice.");
+      const rawMsg = err instanceof Error ? err.message : "";
+      if (/failed to fetch|fetch failed|load failed|network connection|networkerror|err_network/i.test(rawMsg)) {
+        setFormError(
+          uiLang === "ar"
+            ? "تعذر الاتصال بالخادم مؤقتاً. تأكد من استقرار الإنترنت أو انتظر لحظة ثم أعد المحاولة."
+            : "Could not reach the server temporarily. Please check your connection or retry in a moment."
+        );
+      } else {
+        setFormError(rawMsg || "Failed to preview custom voice.");
+      }
     } finally {
       setIsTesting(false);
     }

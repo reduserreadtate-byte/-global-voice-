@@ -15,8 +15,10 @@ import {
   Languages,
   Loader2,
   MessageSquare,
+  SlidersHorizontal,
   Square,
   Upload,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -32,6 +34,7 @@ import {
 } from "../services/geminiService";
 import {
   buildSrtFromTranscriptSegments,
+  extractCleanAudioWavBlob,
   extractDualDialogueFromTranscript,
   formatMediaDuration,
   isVideoLikeFile,
@@ -47,6 +50,19 @@ interface TranscribeModalProps {
   onApplyDialogue: (speaker1Text: string, speaker2Text: string) => void;
   onSendToTranslator: (text: string) => void;
   formatApiError: (err: unknown, fallback: string) => string;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 10_000);
 }
 
 export function TranscribeModal({
@@ -69,8 +85,15 @@ export function TranscribeModal({
 
   const [mode, setMode] = useState<TranscribeMode>("clean");
   const [languageHint, setLanguageHint] = useState<LanguageId | "auto">("auto");
+  const [enhanceSpeech, setEnhanceSpeech] = useState<boolean>(true);
+  const [customTerms, setCustomTerms] = useState<string>("");
 
-  const [phase, setPhase] = useState<"idle" | "extracting" | "transcribing">("idle");
+  const [phase, setPhase] = useState<
+    "idle" | "extracting" | "transcribing" | "downloading_audio"
+  >("idle");
+  const [extractStage, setExtractStage] = useState<
+    "decoding" | "enhancing" | "chunking"
+  >("decoding");
   const [chunkProgress, setChunkProgress] = useState<{
     current: number;
     total: number;
@@ -80,6 +103,7 @@ export function TranscribeModal({
   const [transcriptText, setTranscriptText] = useState("");
   const [segments, setSegments] = useState<TranscribeSegment[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -127,6 +151,7 @@ export function TranscribeModal({
     if (!file) return;
     setSelectedFile(file);
     setErrorMessage(null);
+    setInfoNotice(null);
     setTranscriptText("");
     setSegments([]);
     setTotalDurationSec(0);
@@ -152,6 +177,9 @@ export function TranscribeModal({
     abortRef.current = null;
     setPhase("idle");
     setChunkProgress(null);
+    if (transcriptText.trim()) {
+      setInfoNotice(t.transcribeCancelledNotice);
+    }
   };
 
   const handleStartExtraction = async () => {
@@ -161,13 +189,22 @@ export function TranscribeModal({
     abortRef.current = controller;
 
     setPhase("extracting");
+    setExtractStage("decoding");
     setErrorMessage(null);
+    setInfoNotice(null);
     setTranscriptText("");
     setSegments([]);
     setChunkProgress(null);
 
     try {
-      const prepared = await prepareMediaForTranscription(selectedFile);
+      const prepared = await prepareMediaForTranscription(selectedFile, {
+        enhanceSpeech,
+        onStage: (stage) => {
+          if (!controller.signal.aborted) {
+            setExtractStage(stage);
+          }
+        },
+      });
       if (controller.signal.aborted) return;
 
       setTotalDurationSec(prepared.totalDurationSec);
@@ -175,32 +212,47 @@ export function TranscribeModal({
 
       const combinedTexts: string[] = [];
       const combinedSegments: TranscribeSegment[] = [];
+      const separator = mode === "clean" ? "\n\n" : "\n";
+      const cleanTerms = customTerms.trim() || undefined;
 
       for (let i = 0; i < prepared.chunks.length; i++) {
         if (controller.signal.aborted) return;
         setChunkProgress({ current: i + 1, total: prepared.chunks.length });
 
         const chunk = prepared.chunks[i];
+        const previousContext =
+          combinedTexts.length > 0
+            ? combinedTexts[combinedTexts.length - 1].slice(-280)
+            : undefined;
+
         const res = await transcribeMediaClient({
           audioBase64: chunk.audioBase64,
           mimeType: chunk.mimeType,
           languageHint,
           mode,
           chunkOffsetSec: chunk.startSec,
+          chunkDurationSec: chunk.durationSec,
+          previousContext,
+          customTerms: cleanTerms,
           signal: controller.signal,
         });
 
+        if (controller.signal.aborted) return;
+
         if (res.text.trim()) {
           combinedTexts.push(res.text.trim());
+          setTranscriptText(combinedTexts.join(separator));
         }
         if (res.segments?.length) {
           combinedSegments.push(...res.segments);
+          setSegments([...combinedSegments]);
         }
       }
 
       if (controller.signal.aborted) return;
-      setTranscriptText(combinedTexts.join(mode === "clean" ? "\n\n" : "\n"));
-      setSegments(combinedSegments);
+      if (combinedTexts.length === 0) {
+        setErrorMessage(t.transcribeEmptySpeechErr);
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
@@ -230,6 +282,45 @@ export function TranscribeModal({
     }
   };
 
+  const handleExtractAudioWav = async () => {
+    if (!selectedFile || isBusy) return;
+    setPhase("downloading_audio");
+    setErrorMessage(null);
+    setInfoNotice(null);
+
+    try {
+      const extracted = await extractCleanAudioWavBlob(selectedFile, {
+        enhanceSpeech,
+      });
+      setTotalDurationSec((prev) => prev || extracted.durationSec);
+      const baseName = selectedFile.name.replace(/\.[^.]+$/, "") || "extracted-audio";
+      const suffix = enhanceSpeech ? "-clean-audio.wav" : "-audio.wav";
+      triggerBlobDownload(extracted.blob, `${baseName}${suffix}`);
+      setInfoNotice(t.transcribeAudioReadyNotice);
+    } catch (err) {
+      if (err instanceof Error) {
+        if (err.message === "NO_AUDIO_TRACK") {
+          setErrorMessage(t.transcribeNoAudioErr);
+          return;
+        }
+        if (err.message === "UNSUPPORTED_LARGE_MEDIA") {
+          setErrorMessage(t.transcribeLargeUnsupportedErr);
+          return;
+        }
+      }
+      setErrorMessage(
+        formatApiError(
+          err,
+          uiLang === "ar"
+            ? "تعذر استخراج المسار الصوتي من الملف."
+            : "Could not extract the audio track from this file."
+        )
+      );
+    } finally {
+      setPhase("idle");
+    }
+  };
+
   const handleCopyTranscript = async () => {
     if (!transcriptText.trim()) return;
     try {
@@ -244,30 +335,16 @@ export function TranscribeModal({
   const handleDownloadTxt = () => {
     if (!transcriptText.trim()) return;
     const blob = new Blob([transcriptText], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
     const baseName = selectedFile?.name.replace(/\.[^.]+$/, "") || "transcript";
-    link.download = `${baseName}-transcript.txt`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `${baseName}-transcript.txt`);
   };
 
   const handleDownloadSrt = () => {
     const srt = buildSrtFromTranscriptSegments(segments, totalDurationSec);
     if (!srt) return;
     const blob = new Blob([srt], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
     const baseName = selectedFile?.name.replace(/\.[^.]+$/, "") || "subtitles";
-    link.download = `${baseName}.srt`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `${baseName}.srt`);
   };
 
   const fileSizeLabel = selectedFile
@@ -275,6 +352,24 @@ export function TranscribeModal({
       ? `${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB`
       : `${Math.max(1, Math.round(selectedFile.size / 1024))} KB`
     : "";
+
+  const stageLabel =
+    extractStage === "enhancing"
+      ? t.transcribeStageEnhancing
+      : extractStage === "chunking"
+      ? t.transcribeStageChunking
+      : t.transcribeStageDecoding;
+
+  const progressPct =
+    phase === "transcribing" && chunkProgress && chunkProgress.total > 0
+      ? Math.round((chunkProgress.current / chunkProgress.total) * 100)
+      : phase === "extracting"
+      ? extractStage === "decoding"
+        ? 25
+        : extractStage === "enhancing"
+        ? 60
+        : 88
+      : 0;
 
   return (
     <div
@@ -449,39 +544,126 @@ export function TranscribeModal({
             </div>
           </div>
 
-          {/* Primary Action & Progress */}
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              disabled={!selectedFile || isBusy}
-              onClick={handleStartExtraction}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isBusy ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <FileAudio className="w-4 h-4" />
-              )}
-              <span>
-                {phase === "extracting"
-                  ? t.transcribeExtractingAudio
-                  : phase === "transcribing" && chunkProgress
-                  ? `${t.transcribeProcessingChunk} ${chunkProgress.current} ${t.ofWord} ${chunkProgress.total}`
-                  : t.transcribeStartBtn}
-              </span>
-            </button>
+          {/* Accuracy Controls: DSP Speech Clarity + Domain Terms Hint */}
+          <div className="p-3.5 bg-slate-50 dark:bg-zinc-950/70 border border-slate-200 dark:border-zinc-800 rounded-xl space-y-3">
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enhanceSpeech}
+                disabled={isBusy}
+                onChange={(e) => setEnhanceSpeech(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-zinc-700 accent-teal-700 dark:accent-emerald-500 cursor-pointer"
+              />
+              <div className="min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-zinc-100">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                  <span>{t.transcribeEnhanceAudioLabel}</span>
+                </span>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-zinc-400 leading-relaxed">
+                  {t.transcribeEnhanceAudioHint}
+                </p>
+              </div>
+            </label>
 
-            {isBusy && (
+            <div>
+              <label
+                htmlFor="transcribe-terms-input"
+                className="block text-[11px] font-semibold text-slate-700 dark:text-zinc-300 mb-1"
+              >
+                {t.transcribeTermsLabel}
+              </label>
+              <input
+                id="transcribe-terms-input"
+                type="text"
+                dir="auto"
+                value={customTerms}
+                disabled={isBusy}
+                maxLength={400}
+                onChange={(e) => setCustomTerms(e.target.value)}
+                placeholder={t.transcribeTermsPlaceholder}
+                className="w-full px-3 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100"
+              />
+            </div>
+          </div>
+
+          {/* Primary Actions & Progress */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
-                onClick={handleCancel}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900/70 rounded-lg transition-colors cursor-pointer"
+                disabled={!selectedFile || isBusy}
+                onClick={handleStartExtraction}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Square className="w-3.5 h-3.5" />
-                <span>{t.cancelBtn}</span>
+                {phase === "extracting" || phase === "transcribing" ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <FileAudio className="w-4 h-4" />
+                )}
+                <span>
+                  {phase === "extracting"
+                    ? stageLabel
+                    : phase === "transcribing" && chunkProgress
+                    ? `${t.transcribeProcessingChunk} ${chunkProgress.current} ${t.ofWord} ${chunkProgress.total}`
+                    : t.transcribeStartBtn}
+                </span>
               </button>
+
+              <button
+                type="button"
+                disabled={!selectedFile || isBusy}
+                onClick={handleExtractAudioWav}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-100 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 border border-slate-200 dark:border-zinc-700 disabled:opacity-45 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {phase === "downloading_audio" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 text-teal-700 dark:text-emerald-400" />
+                )}
+                <span>
+                  {phase === "downloading_audio"
+                    ? t.transcribeDownloadingAudioBtn
+                    : t.transcribeDownloadAudioBtn}
+                </span>
+              </button>
+
+              {(phase === "extracting" || phase === "transcribing") && (
+                <button
+                  type="button"
+                  onClick={handleCancel}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900/70 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>{t.cancelBtn}</span>
+                </button>
+              )}
+            </div>
+
+            {(phase === "extracting" || phase === "transcribing") && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                  <span>
+                    {phase === "extracting"
+                      ? stageLabel
+                      : `${t.transcribeProcessingChunk} ${chunkProgress?.current ?? 1} / ${chunkProgress?.total ?? 1}`}
+                  </span>
+                  <span>{progressPct}%</span>
+                </div>
+                <div className="w-full h-1.5 bg-slate-200 dark:bg-zinc-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-teal-700 dark:bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${Math.max(6, progressPct)}%` }}
+                  />
+                </div>
+              </div>
             )}
           </div>
+
+          {infoNotice && !errorMessage && (
+            <div className="p-3 bg-teal-50 dark:bg-emerald-950/40 border border-teal-200 dark:border-emerald-900/60 rounded-lg text-xs text-teal-800 dark:text-emerald-300">
+              {infoNotice}
+            </div>
+          )}
 
           {errorMessage && (
             <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900/60 rounded-lg text-xs text-red-700 dark:text-red-300">
@@ -522,7 +704,7 @@ export function TranscribeModal({
                     <Download className="w-3.5 h-3.5" />
                     <span>{t.transcribeDownloadTxt}</span>
                   </button>
-                  {segments.length > 0 && mode === "timestamps" && (
+                  {segments.length > 0 && (
                     <>
                       <span aria-hidden="true">·</span>
                       <button

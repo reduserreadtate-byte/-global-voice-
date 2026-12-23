@@ -134,6 +134,8 @@ export declare function translateLiveVideoAudioServer(params: {
   targetLanguageLabel: string;
   batchStartSec?: number;
   batchEndSec?: number;
+  wavDurationSec?: number;
+  previousContext?: string;
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;
@@ -146,6 +148,7 @@ export declare function analyzeHighAccuracyVideoServer(params: {
   targetLanguageLabel: string;
   chunkOffsetSec?: number;
   chunkDurationSec?: number;
+  previousContext?: string;
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;
@@ -158,7 +161,7 @@ export declare function retranslateVideoSegmentsServer(params: {
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;
-  translations: { id: string; translatedText: string }[];
+  translations: { id: string; originalText?: string; translatedText: string }[];
 }>;
 
 

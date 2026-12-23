@@ -830,7 +830,7 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const handleImportScriptFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -1011,10 +1011,30 @@ export default function App() {
           : "The server returned an unexpected non-JSON response. Please refresh the page and try again.";
       }
 
+      if (
+        err.code === "NETWORK_ERROR" ||
+        /failed to fetch|fetch failed|load failed|network connection|networkerror/i.test(
+          err.message
+        )
+      ) {
+        return uiLang === "ar"
+          ? "تعذر الاتصال بالخادم مؤقتاً. تأكد من استقرار الإنترنت أو انتظر لحظة ثم أعد المحاولة."
+          : "Could not reach the server temporarily. Please check your connection or retry in a moment.";
+      }
+
       return err.message || fallback;
     }
 
     if (err instanceof Error) {
+      if (
+        /failed to fetch|fetch failed|load failed|networkerror|err_network/i.test(
+          err.message
+        )
+      ) {
+        return uiLang === "ar"
+          ? "تعذر الاتصال بالخادم مؤقتاً. تأكد من استقرار الإنترنت أو انتظر لحظة ثم أعد المحاولة."
+          : "Could not reach the server temporarily. Please check your connection or retry in a moment.";
+      }
       return err.message || fallback;
     }
     return fallback;
@@ -1400,7 +1420,7 @@ export default function App() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const handleDeleteHistoryItem = async (id: string) => {

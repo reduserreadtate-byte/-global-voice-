@@ -166,6 +166,10 @@ async function startServer() {
         typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
           ? body.chunkOffsetSec
           : 0;
+      const chunkDurationSec =
+        typeof body.chunkDurationSec === "number" && Number.isFinite(body.chunkDurationSec)
+          ? body.chunkDurationSec
+          : 0;
 
       const result = await transcribeMediaServer({
         audioBase64,
@@ -173,6 +177,9 @@ async function startServer() {
         languageHint,
         mode: normalizeTranscribeMode(body.mode),
         chunkOffsetSec,
+        chunkDurationSec,
+        previousContext: readOptionalString(body.previousContext, 400),
+        customTerms: readOptionalString(body.customTerms, 500),
         signal: controller.signal,
       });
 
@@ -222,6 +229,8 @@ async function startServer() {
         return;
       }
 
+      const previousContext = readOptionalString(body.previousContext, 400);
+
       if (action === "high-accuracy") {
         const chunkOffsetSec =
           typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
@@ -238,6 +247,7 @@ async function startServer() {
           targetLanguageLabel,
           chunkOffsetSec,
           chunkDurationSec,
+          previousContext,
           signal: controller.signal,
         });
         res.json(result);
@@ -259,6 +269,7 @@ async function startServer() {
         targetLanguageLabel,
         batchStartSec,
         batchEndSec,
+        previousContext,
         signal: controller.signal,
       });
       res.json(result);
@@ -324,9 +335,12 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 300_000;
 }
 
 startServer();

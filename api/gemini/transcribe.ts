@@ -37,6 +37,10 @@ export default async function handler(
       typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
         ? body.chunkOffsetSec
         : 0;
+    const chunkDurationSec =
+      typeof body.chunkDurationSec === "number" && Number.isFinite(body.chunkDurationSec)
+        ? body.chunkDurationSec
+        : 0;
 
     const result = await transcribeMediaServer({
       audioBase64,
@@ -44,6 +48,9 @@ export default async function handler(
       languageHint,
       mode: normalizeTranscribeMode(body.mode),
       chunkOffsetSec,
+      chunkDurationSec,
+      previousContext: readOptionalString(body.previousContext, 400),
+      customTerms: readOptionalString(body.customTerms, 500),
       signal: controller.signal,
     });
 

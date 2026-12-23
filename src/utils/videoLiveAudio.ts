@@ -272,6 +272,7 @@ const RTL_LANGUAGE_KEYWORDS = [
 ];
 
 const RTL_CHAR_REGEX = /[\u0590-\u07FF\uFB1D-\uFDFF\uFE70-\uFEFC]/;
+const STRONG_LTR_CHAR_REGEX = /[A-Za-z\u00C0-\u024F\u0370-\u052F\u1100-\u11FF\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/;
 const ARABIC_SCRIPT_CHAR_REGEX = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
 const ARABIC_SCRIPT_GLOBAL_REGEX =
   /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+(?:\s+[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*/g;
@@ -351,8 +352,12 @@ export function isRtlLanguageName(languageInput?: string): boolean {
 }
 
 export function detectTextDirection(text: string, fallbackLanguage?: string): "rtl" | "ltr" {
-  if (text && RTL_CHAR_REGEX.test(text)) {
-    return "rtl";
+  if (text) {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (RTL_CHAR_REGEX.test(ch)) return "rtl";
+      if (STRONG_LTR_CHAR_REGEX.test(ch)) return "ltr";
+    }
   }
   if (fallbackLanguage && isRtlLanguageName(fallbackLanguage)) {
     return "rtl";
@@ -381,6 +386,18 @@ export function computePeakAmplitude(samples: Float32Array): number {
   return peak;
 }
 
+export function computeRmsAmplitude(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSq = 0;
+  let count = 0;
+  for (let i = 0; i < samples.length; i += 2) {
+    const s = samples[i] ?? 0;
+    sumSq += s * s;
+    count += 1;
+  }
+  return count > 0 ? Math.sqrt(sumSq / count) : 0;
+}
+
 export function downsampleFloatBufferTo16kWavBase64(
   samples: Float32Array,
   inputSampleRate: number
@@ -388,23 +405,65 @@ export function downsampleFloatBufferTo16kWavBase64(
   const targetRate = 16000;
   const safeInputRate =
     Number.isFinite(inputSampleRate) && inputSampleRate >= 8000 ? inputSampleRate : 48000;
+
+  // 1. Remove DC offset and sub-85Hz rumble/thuds with a lightweight 1st-order high-pass filter
+  const filtered = new Float32Array(samples.length);
+  const rc = 1 / (2 * Math.PI * 85);
+  const dt = 1 / safeInputRate;
+  const alpha = rc / (rc + dt);
+  let prevIn = 0;
+  let prevOut = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i] ?? 0;
+    const y = alpha * (prevOut + x - prevIn);
+    prevIn = x;
+    prevOut = y;
+    filtered[i] = y;
+  }
+
+  // 2. Anti-aliased windowed downsampling to 16kHz so speech sibilants and consonants stay crisp
   const ratio = safeInputRate / targetRate;
-  const targetLength = Math.max(1, Math.floor(samples.length / ratio));
+  const targetLength = Math.max(1, Math.floor(filtered.length / ratio));
   const resampled = new Float32Array(targetLength);
 
   if (Math.abs(ratio - 1) < 0.01) {
-    resampled.set(samples.subarray(0, targetLength));
+    resampled.set(filtered.subarray(0, targetLength));
+  } else if (ratio > 1.05) {
+    for (let i = 0; i < targetLength; i++) {
+      const start = i * ratio;
+      const end = Math.min(filtered.length, (i + 1) * ratio);
+      const firstIdx = Math.floor(start);
+      const lastIdx = Math.min(filtered.length - 1, Math.ceil(end) - 1);
+      let weightedSum = 0;
+      let totalWeight = 0;
+      for (let idx = firstIdx; idx <= lastIdx; idx++) {
+        const segStart = Math.max(start, idx);
+        const segEnd = Math.min(end, idx + 1);
+        const weight = Math.max(0, segEnd - segStart);
+        if (weight > 0) {
+          weightedSum += filtered[idx] * weight;
+          totalWeight += weight;
+        }
+      }
+      resampled[i] = totalWeight > 0 ? weightedSum / totalWeight : filtered[firstIdx] ?? 0;
+    }
   } else {
     for (let i = 0; i < targetLength; i++) {
       const srcPos = i * ratio;
       const idx0 = Math.floor(srcPos);
-      const idx1 = Math.min(samples.length - 1, idx0 + 1);
+      const idx1 = Math.min(filtered.length - 1, idx0 + 1);
       const frac = srcPos - idx0;
-      const s0 = samples[idx0] ?? 0;
-      const s1 = samples[idx1] ?? 0;
-      resampled[i] = s0 + (s1 - s0) * frac;
+      resampled[i] = filtered[idx0] + (filtered[idx1] - filtered[idx0]) * frac;
     }
   }
+
+  // 3. Soft speech-level peak normalization so quiet dialogue is clearly audible to ASR
+  let peak = 0;
+  for (let i = 0; i < resampled.length; i++) {
+    const a = Math.abs(resampled[i]);
+    if (a > peak) peak = a;
+  }
+  const gain = peak >= 0.004 ? Math.min(8, 0.88 / peak) : 1;
 
   const totalPcmLength = resampled.length * 2;
   const output = new Uint8Array(44 + totalPcmLength);
@@ -432,13 +491,190 @@ export function downsampleFloatBufferTo16kWavBase64(
 
   let offset = 44;
   for (let i = 0; i < resampled.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, resampled[i] ?? 0));
+    const scaled = resampled[i] * gain;
+    const clamped = Math.max(-1, Math.min(1, scaled));
     const int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
     view.setInt16(offset, Math.round(int16), true);
     offset += 2;
   }
 
   return uint8ArrayToBase64(output);
+}
+
+const WAV_WORKER_CODE = `
+function encode16kWavBase64(samples, inputSampleRate) {
+  var targetRate = 16000;
+  var safeInputRate = Number.isFinite(inputSampleRate) && inputSampleRate >= 8000 ? inputSampleRate : 48000;
+  var filtered = new Float32Array(samples.length);
+  var rc = 1 / (2 * Math.PI * 85);
+  var dt = 1 / safeInputRate;
+  var alpha = rc / (rc + dt);
+  var prevIn = 0;
+  var prevOut = 0;
+  for (var i = 0; i < samples.length; i++) {
+    var x = samples[i] || 0;
+    var y = alpha * (prevOut + x - prevIn);
+    prevIn = x;
+    prevOut = y;
+    filtered[i] = y;
+  }
+
+  var ratio = safeInputRate / targetRate;
+  var targetLength = Math.max(1, Math.floor(filtered.length / ratio));
+  var resampled = new Float32Array(targetLength);
+
+  if (Math.abs(ratio - 1) < 0.01) {
+    resampled.set(filtered.subarray(0, targetLength));
+  } else if (ratio > 1.05) {
+    for (var j = 0; j < targetLength; j++) {
+      var start = j * ratio;
+      var end = Math.min(filtered.length, (j + 1) * ratio);
+      var firstIdx = Math.floor(start);
+      var lastIdx = Math.min(filtered.length - 1, Math.ceil(end) - 1);
+      var weightedSum = 0;
+      var totalWeight = 0;
+      for (var idx = firstIdx; idx <= lastIdx; idx++) {
+        var segStart = Math.max(start, idx);
+        var segEnd = Math.min(end, idx + 1);
+        var weight = Math.max(0, segEnd - segStart);
+        if (weight > 0) {
+          weightedSum += filtered[idx] * weight;
+          totalWeight += weight;
+        }
+      }
+      resampled[j] = totalWeight > 0 ? weightedSum / totalWeight : (filtered[firstIdx] || 0);
+    }
+  } else {
+    for (var k = 0; k < targetLength; k++) {
+      var srcPos = k * ratio;
+      var idx0 = Math.floor(srcPos);
+      var idx1 = Math.min(filtered.length - 1, idx0 + 1);
+      var frac = srcPos - idx0;
+      resampled[k] = filtered[idx0] + (filtered[idx1] - filtered[idx0]) * frac;
+    }
+  }
+
+  var peak = 0;
+  for (var p = 0; p < resampled.length; p++) {
+    var a = Math.abs(resampled[p]);
+    if (a > peak) peak = a;
+  }
+  var gain = peak >= 0.004 ? Math.min(8, 0.88 / peak) : 1;
+
+  var totalPcmLength = resampled.length * 2;
+  var output = new Uint8Array(44 + totalPcmLength);
+  var view = new DataView(output.buffer);
+  var writeAscii = function(offset, str) {
+    for (var c = 0; c < str.length; c++) output[offset + c] = str.charCodeAt(c);
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + totalPcmLength, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, totalPcmLength, true);
+
+  var offset = 44;
+  for (var m = 0; m < resampled.length; m++) {
+    var scaled = resampled[m] * gain;
+    var clamped = Math.max(-1, Math.min(1, scaled));
+    var int16 = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    view.setInt16(offset, Math.round(int16), true);
+    offset += 2;
+  }
+
+  var sliceSize = 0x4000;
+  var parts = [];
+  for (var b = 0; b < output.length; b += sliceSize) {
+    var sub = output.subarray(b, Math.min(b + sliceSize, output.length));
+    parts.push(String.fromCharCode.apply(null, sub));
+  }
+  return btoa(parts.join(""));
+}
+
+self.onmessage = function(e) {
+  var d = e.data;
+  try {
+    var samples = new Float32Array(d.buffer);
+    var base64 = encode16kWavBase64(samples, d.sampleRate);
+    self.postMessage({ id: d.id, base64: base64 });
+  } catch (err) {
+    self.postMessage({ id: d.id, error: String(err) });
+  }
+};
+`;
+
+let sharedWavWorker: Worker | null = null;
+let wavWorkerUnavailable = false;
+let wavWorkerReqSeq = 1;
+const wavWorkerPending = new Map<
+  number,
+  { resolve: (b64: string) => void; reject: (err: unknown) => void }
+>();
+
+function getSharedWavWorker(): Worker | null {
+  if (wavWorkerUnavailable || typeof Worker === "undefined") return null;
+  if (sharedWavWorker) return sharedWavWorker;
+  let blobUrl = "";
+  try {
+    const blob = new Blob([WAV_WORKER_CODE], { type: "application/javascript" });
+    blobUrl = URL.createObjectURL(blob);
+    const worker = new Worker(blobUrl);
+    URL.revokeObjectURL(blobUrl);
+    worker.onmessage = (event: MessageEvent<{ id: number; base64?: string; error?: string }>) => {
+      const pending = wavWorkerPending.get(event.data.id);
+      if (!pending) return;
+      wavWorkerPending.delete(event.data.id);
+      if (event.data.base64 !== undefined) {
+        pending.resolve(event.data.base64);
+      } else {
+        pending.reject(new Error(event.data.error || "WAV_WORKER_FAILED"));
+      }
+    };
+    worker.onerror = () => {
+      wavWorkerUnavailable = true;
+      sharedWavWorker = null;
+      for (const [, p] of wavWorkerPending) {
+        p.reject(new Error("WAV_WORKER_ERROR"));
+      }
+      wavWorkerPending.clear();
+    };
+    sharedWavWorker = worker;
+    return worker;
+  } catch {
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    wavWorkerUnavailable = true;
+    return null;
+  }
+}
+
+export async function downsampleFloatBufferTo16kWavBase64Async(
+  samples: Float32Array,
+  inputSampleRate: number
+): Promise<string> {
+  const worker = getSharedWavWorker();
+  if (!worker) {
+    return downsampleFloatBufferTo16kWavBase64(samples, inputSampleRate);
+  }
+  const id = wavWorkerReqSeq++;
+  const copy = new Float32Array(samples);
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      wavWorkerPending.set(id, { resolve, reject });
+      worker.postMessage({ id, buffer: copy.buffer, sampleRate: inputSampleRate }, [
+        copy.buffer,
+      ]);
+    });
+  } catch {
+    return downsampleFloatBufferTo16kWavBase64(samples, inputSampleRate);
+  }
 }
 
 export function isExternalStreamingPlatformUrl(rawUrl: string): boolean {
@@ -522,18 +758,25 @@ export async function fetchRemoteVideoAsFile(
     );
   }
 
-  const response = await fetch(rawUrl.trim(), { mode: "cors", signal });
-  if (!response.ok) {
+  try {
+    const response = await fetch(rawUrl.trim(), { mode: "cors", signal });
+    if (!response.ok) {
+      throw new Error("CORS_BLOCKED");
+    }
+    const blob = await response.blob();
+    const mime =
+      blob.type && (blob.type.startsWith("video/") || blob.type.startsWith("audio/"))
+        ? blob.type
+        : "video/mp4";
+    const pathParts = new URL(rawUrl.trim()).pathname.split("/");
+    const lastName = pathParts[pathParts.length - 1] || "remote-video.mp4";
+    return new File([blob], lastName, { type: mime });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
     throw new Error("CORS_BLOCKED");
   }
-  const blob = await response.blob();
-  const mime =
-    blob.type && (blob.type.startsWith("video/") || blob.type.startsWith("audio/"))
-      ? blob.type
-      : "video/mp4";
-  const pathParts = new URL(rawUrl.trim()).pathname.split("/");
-  const lastName = pathParts[pathParts.length - 1] || "remote-video.mp4";
-  return new File([blob], lastName, { type: mime });
 }
 
 interface AttachedVideoAudioPipeline {
@@ -543,6 +786,7 @@ interface AttachedVideoAudioPipeline {
   legacyProcessor: ScriptProcessorNode | null;
   gainSink: GainNode;
   onSamples: ((samples: Float32Array, sampleRate: number) => void) | null;
+  onError: ((err: unknown) => void) | null;
   initStarted: boolean;
   destroyed: boolean;
   routedToDestination: boolean;
@@ -621,6 +865,14 @@ function tryAcquireCaptureAudioSource(
       return null;
     }
     const stream = captureFn.call(videoEl);
+    // Stop unused video tracks immediately so Chromium doesn't copy decoded video frames for captureStream
+    for (const vTrack of stream.getVideoTracks()) {
+      try {
+        vTrack.stop();
+      } catch {
+        // Ignore
+      }
+    }
     const audioTracks = stream.getAudioTracks();
     if (!audioTracks || audioTracks.length === 0) {
       return null;
@@ -640,22 +892,23 @@ async function initAudioPipelineAsync(
   const { ctx, gainSink } = pipeline;
   if (pipeline.destroyed) return;
 
-  // Prefer non-invasive captureStream so hardware A/V sync on <video> is never disturbed;
-  // fall back cleanly to createMediaElementSource when needed.
-  const captured = tryAcquireCaptureAudioSource(ctx, videoEl);
-  let source: AudioNode;
-  if (captured) {
-    source = captured.source;
-    pipeline.captureTracks = captured.tracks;
-    pipeline.routedToDestination = false;
-  } else {
-    const mediaSource = ctx.createMediaElementSource(videoEl);
-    // Keep original audio flowing cleanly to speakers when Web Audio owns the element
-    mediaSource.connect(ctx.destination);
-    source = mediaSource;
-    pipeline.routedToDestination = true;
-  }
-  pipeline.source = source;
+  try {
+    // Prefer non-invasive captureStream so hardware A/V sync on <video> is never disturbed;
+    // fall back cleanly to createMediaElementSource when needed.
+    const captured = tryAcquireCaptureAudioSource(ctx, videoEl);
+    let source: AudioNode;
+    if (captured) {
+      source = captured.source;
+      pipeline.captureTracks = captured.tracks;
+      pipeline.routedToDestination = false;
+    } else {
+      const mediaSource = ctx.createMediaElementSource(videoEl);
+      // Keep original audio flowing cleanly to speakers when Web Audio owns the element
+      mediaSource.connect(ctx.destination);
+      source = mediaSource;
+      pipeline.routedToDestination = true;
+    }
+    pipeline.source = source;
 
   // Prefer off-main-thread AudioWorkletNode so React/UI renders never stall audio or video frames
   if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
@@ -709,15 +962,22 @@ async function initAudioPipelineAsync(
     pipeline.onSamples(copy, ctx.sampleRate);
   };
 
-  source.connect(processor);
-  processor.connect(gainSink);
-  gainSink.connect(ctx.destination);
-  pipeline.legacyProcessor = processor;
+    source.connect(processor);
+    processor.connect(gainSink);
+    gainSink.connect(ctx.destination);
+    pipeline.legacyProcessor = processor;
+  } catch (err) {
+    if (!pipeline.destroyed) {
+      pipeline.initStarted = false;
+      pipeline.onError?.(err);
+    }
+  }
 }
 
 export function attachVideoAudioTap(
   videoEl: HTMLVideoElement,
-  onSamples: (samples: Float32Array, sampleRate: number) => void
+  onSamples: (samples: Float32Array, sampleRate: number) => void,
+  onError?: (err: unknown) => void
 ): { detach: () => void; sampleRate: number } {
   const AudioCtx =
     window.AudioContext ||
@@ -745,6 +1005,7 @@ export function attachVideoAudioTap(
       legacyProcessor: null,
       gainSink,
       onSamples: null,
+      onError: null,
       initStarted: false,
       destroyed: false,
       routedToDestination: false,
@@ -759,6 +1020,7 @@ export function attachVideoAudioTap(
 
   const currentPipeline = pipeline;
   currentPipeline.onSamples = onSamples;
+  currentPipeline.onError = onError ?? null;
   if (currentPipeline.workletNode) {
     currentPipeline.workletNode.port.postMessage({ active: true });
   }
@@ -773,6 +1035,9 @@ export function attachVideoAudioTap(
     detach: () => {
       if (currentPipeline.onSamples === onSamples) {
         currentPipeline.onSamples = null;
+      }
+      if (currentPipeline.onError === onError) {
+        currentPipeline.onError = null;
       }
       if (currentPipeline.workletNode) {
         try {
@@ -845,6 +1110,15 @@ export function destroyVideoAudioTap(videoEl: HTMLVideoElement | null | undefine
   }
 }
 
+function normalizeSegmentCompareText(text: string): string {
+  return (text || "")
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, "")
+    .replace(/[.,!?؟،؛:"'()[\]{}…\-–—]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function mergeTranslatedSegments(
   existing: VideoTranslatedSegment[],
   incoming: Array<{
@@ -860,10 +1134,21 @@ export function mergeTranslatedSegments(
   const winStart = Math.max(0, windowStartSec - 0.15);
   const winEnd = windowEndSec + 0.15;
 
-  const filteredExisting = existing.filter((seg) => {
-    const mid = (seg.startSec + seg.endSec) / 2;
-    return mid < winStart || mid > winEnd;
-  });
+  const filteredExisting =
+    incoming.length > 0
+      ? existing.filter((seg) => {
+          const mid = (seg.startSec + seg.endSec) / 2;
+          if (mid >= winStart && mid <= winEnd) {
+            return false;
+          }
+          const overlap = Math.max(
+            0,
+            Math.min(seg.endSec, winEnd) - Math.max(seg.startSec, winStart)
+          );
+          const span = Math.max(0.25, seg.endSec - seg.startSec);
+          return overlap / span < 0.45;
+        })
+      : [...existing];
 
   const additions: VideoTranslatedSegment[] = [];
   for (const item of incoming) {
@@ -871,24 +1156,90 @@ export function mergeTranslatedSegments(
     const trans = item.translatedText.trim();
     if (!orig && !trans) continue;
 
-    const duplicateNearby = [...filteredExisting, ...additions].some(
-      (prev) =>
-        Math.abs(prev.startSec - item.startSec) < 1.5 &&
-        (prev.originalText.trim().toLowerCase() === orig.toLowerCase() ||
-          prev.translatedText.trim().toLowerCase() === trans.toLowerCase())
-    );
+    const itemStart = Math.max(0, item.startSec);
+    const itemEnd = Math.max(itemStart + 0.45, item.endSec);
+    const normOrig = normalizeSegmentCompareText(orig);
+    const normTrans = normalizeSegmentCompareText(trans);
+
+    const duplicateNearby = [...filteredExisting, ...additions].some((prev) => {
+      const timeOverlap =
+        Math.min(prev.endSec, itemEnd) - Math.max(prev.startSec, itemStart);
+      if (Math.abs(prev.startSec - itemStart) >= 2.2 && timeOverlap <= 0.25) {
+        return false;
+      }
+      const prevOrig = normalizeSegmentCompareText(prev.originalText);
+      const prevTrans = normalizeSegmentCompareText(prev.translatedText);
+      return (
+        (normOrig &&
+          prevOrig &&
+          (prevOrig === normOrig ||
+            (timeOverlap > 0.25 &&
+              normOrig.length >= 6 &&
+              (prevOrig.includes(normOrig) || normOrig.includes(prevOrig))))) ||
+        (normTrans &&
+          prevTrans &&
+          (prevTrans === normTrans ||
+            (timeOverlap > 0.25 &&
+              normTrans.length >= 6 &&
+              (prevTrans.includes(normTrans) || normTrans.includes(prevTrans)))))
+      );
+    });
     if (duplicateNearby) continue;
 
     additions.push({
       id: makeId(),
-      startSec: Number(Math.max(0, item.startSec).toFixed(3)),
-      endSec: Number(Math.max(item.startSec + 0.4, item.endSec).toFixed(3)),
+      startSec: Number(itemStart.toFixed(3)),
+      endSec: Number(itemEnd.toFixed(3)),
       originalText: orig || trans,
       translatedText: trans || orig,
     });
   }
 
-  return [...filteredExisting, ...additions].sort((a, b) => a.startSec - b.startSec);
+  const sorted = [...filteredExisting, ...additions].sort(
+    (a, b) => a.startSec - b.startSec
+  );
+
+  // Prevent adjacent segment timestamp overlaps so timeline blocks & cues stay crisp
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const cur = sorted[i];
+    const next = sorted[i + 1];
+    if (cur.endSec > next.startSec && next.startSec > cur.startSec + 0.35) {
+      cur.endSec = Number(
+        Math.max(cur.startSec + 0.35, next.startSec - 0.02).toFixed(3)
+      );
+    }
+  }
+
+  return sorted;
+}
+
+export function getShiftedCueWindow(
+  seg: Pick<VideoTranslatedSegment, "startSec" | "endSec">,
+  syncOffsetSec = 0,
+  minSpanSec = 0.1
+): { startSec: number; endSec: number } {
+  const startSec = Math.max(0, seg.startSec - syncOffsetSec);
+  const endSec = Math.max(startSec + minSpanSec, seg.endSec - syncOffsetSec);
+  return { startSec, endSec };
+}
+
+export function findHoveredSegmentAtPlayhead(
+  segments: VideoTranslatedSegment[],
+  playheadSec: number,
+  syncOffsetSec = 0
+): VideoTranslatedSegment | null {
+  if (segments.length === 0) return null;
+  const adjustedSec = Math.max(0, playheadSec + syncOffsetSec);
+  let matched: VideoTranslatedSegment | null = null;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (adjustedSec >= seg.startSec && adjustedSec <= seg.endSec) {
+      matched = seg;
+    } else if (seg.startSec > adjustedSec) {
+      break;
+    }
+  }
+  return matched;
 }
 
 export function findActiveSegmentAtTime(
@@ -920,7 +1271,8 @@ export interface SmartTrackingState {
 export function resolveSmartTrackingState(
   segments: VideoTranslatedSegment[],
   currentTimeSec: number,
-  syncOffsetSec = 0
+  syncOffsetSec = 0,
+  exactTiming = false
 ): SmartTrackingState {
   const adjustedTimeSec = Math.max(0, currentTimeSec + syncOffsetSec);
 
@@ -939,17 +1291,31 @@ export function resolveSmartTrackingState(
   }
 
   let activeIdx = -1;
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    if (adjustedTimeSec >= seg.startSec - 0.18 && adjustedTimeSec <= seg.endSec + 0.35) {
-      activeIdx = i;
-      break;
+  if (exactTiming) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (adjustedTimeSec >= seg.startSec && adjustedTimeSec <= seg.endSec) {
+        activeIdx = i;
+      } else if (seg.startSec > adjustedTimeSec) {
+        break;
+      }
+    }
+  } else {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (adjustedTimeSec >= seg.startSec - 0.18 && adjustedTimeSec <= seg.endSec + 0.35) {
+        activeIdx = i;
+        break;
+      }
+      if (seg.startSec - 0.18 > adjustedTimeSec) {
+        break;
+      }
     }
   }
 
   if (activeIdx !== -1) {
     const active = segments[activeIdx];
-    const span = Math.max(0.4, active.endSec - active.startSec);
+    const span = Math.max(0.2, active.endSec - active.startSec);
     const ratio = Math.max(0, Math.min(1, (adjustedTimeSec - active.startSec) / span));
     const words = active.translatedText.trim().split(/\s+/).filter(Boolean);
     const highlightedWordCount =
@@ -968,8 +1334,7 @@ export function resolveSmartTrackingState(
     };
   }
 
-  // Anti-flicker smart bridge: if speaker just finished a sentence within the last 1.8s
-  // before the next sentence starts, keep holding it softly instead of flashing blank.
+  // Anti-flicker smart bridge (disabled for exact imported subtitle timing)
   let lastEndedIdx = -1;
   let upcomingIdx = -1;
   for (let i = 0; i < segments.length; i++) {
@@ -983,7 +1348,8 @@ export function resolveSmartTrackingState(
   const recentEnded = lastEndedIdx !== -1 ? segments[lastEndedIdx] : null;
   const upcoming = upcomingIdx !== -1 ? segments[upcomingIdx] : null;
   const gapSinceEnded = recentEnded ? adjustedTimeSec - recentEnded.endSec : Number.POSITIVE_INFINITY;
-  const shouldBridge = Boolean(recentEnded && gapSinceEnded >= 0 && gapSinceEnded <= 1.8);
+  const shouldBridge =
+    !exactTiming && Boolean(recentEnded && gapSinceEnded >= 0 && gapSinceEnded <= 1.8);
 
   return {
     adjustedTimeSec,
@@ -994,9 +1360,515 @@ export function resolveSmartTrackingState(
     previousSegment: recentEnded,
     nextSegment: upcoming,
     progressPct: shouldBridge ? 100 : 0,
-    highlightedWordCount: shouldBridge && recentEnded
-      ? recentEnded.translatedText.trim().split(/\s+/).filter(Boolean).length
-      : 0,
+    highlightedWordCount:
+      shouldBridge && recentEnded
+        ? recentEnded.translatedText.trim().split(/\s+/).filter(Boolean).length
+        : 0,
   };
 }
 
+function parseSubtitleTimestampToSec(raw: string): number | null {
+  const cleaned = raw.trim().replace(",", ".");
+  const parts = cleaned.split(":");
+  if (parts.length === 3) {
+    const h = Number.parseFloat(parts[0]);
+    const m = Number.parseFloat(parts[1]);
+    const s = Number.parseFloat(parts[2]);
+    if (Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)) {
+      return Math.max(0, h * 3600 + m * 60 + s);
+    }
+  } else if (parts.length === 2) {
+    const m = Number.parseFloat(parts[0]);
+    const s = Number.parseFloat(parts[1]);
+    if (Number.isFinite(m) && Number.isFinite(s)) {
+      return Math.max(0, m * 60 + s);
+    }
+  }
+  return null;
+}
+
+function decodeSubtitleEntitiesAndTags(line: string): string {
+  return line
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/\{\\[^}]*\}/g, "")
+    .replace(/<\/?(?:i|b|u|s|em|strong|font|c|v|ruby|rt|span|lang)\b[^>]*>/gi, "")
+    .replace(/<(\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .split("\n")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+function parseAssSubtitleContent(
+  normalized: string,
+  makeId: () => string
+): VideoTranslatedSegment[] {
+  const lines = normalized.split("\n");
+  let startIdx = 1;
+  let endIdx = 2;
+  let textIdx = 9;
+  let totalCols = 10;
+  let inEvents = false;
+  const parsed: VideoTranslatedSegment[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^\[events\]$/i.test(line)) {
+      inEvents = true;
+      continue;
+    }
+    if (/^\[[^\]]+\]$/.test(line)) {
+      inEvents = false;
+      continue;
+    }
+    if ((inEvents || !/^\[/i.test(line)) && /^Format:/i.test(line) && /start/i.test(line) && /text/i.test(line)) {
+      const cols = line
+        .slice("Format:".length)
+        .split(",")
+        .map((c) => c.trim().toLowerCase());
+      const sI = cols.indexOf("start");
+      const eI = cols.indexOf("end");
+      const tI = cols.indexOf("text");
+      if (sI >= 0 && eI >= 0 && tI >= 0) {
+        startIdx = sI;
+        endIdx = eI;
+        textIdx = tI;
+        totalCols = cols.length;
+      }
+      continue;
+    }
+    if (!/^Dialogue:/i.test(line)) continue;
+
+    const payload = line.slice("Dialogue:".length).trimStart();
+    const parts: string[] = [];
+    let cursor = 0;
+    for (let c = 0; c < Math.max(textIdx, totalCols - 1); c++) {
+      const comma = payload.indexOf(",", cursor);
+      if (comma === -1) break;
+      parts.push(payload.slice(cursor, comma).trim());
+      cursor = comma + 1;
+    }
+    parts.push(payload.slice(cursor));
+
+    const startSec = parseSubtitleTimestampToSec(parts[startIdx] || "");
+    const endSecRaw = parseSubtitleTimestampToSec(parts[endIdx] || "");
+    const rawText = parts[textIdx] || "";
+    if (startSec === null || endSecRaw === null || !rawText) continue;
+
+    const cleanLines = rawText
+      .replace(/\\h/g, " ")
+      .replace(/\\N/g, "\n")
+      .replace(/\\n/g, "\n")
+      .split("\n")
+      .map((l) => decodeSubtitleEntitiesAndTags(l))
+      .filter(Boolean);
+
+    const joinedText = cleanLines.join("\n").trim();
+    if (!joinedText) continue;
+
+    parsed.push({
+      id: makeId(),
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(Math.max(startSec + 0.05, endSecRaw).toFixed(3)),
+      originalText: joinedText,
+      translatedText: joinedText,
+    });
+  }
+
+  return parsed.sort((a, b) => a.startSec - b.startSec);
+}
+
+export function parseSubtitleFileToSegments(
+  rawContent: string,
+  makeId: () => string
+): VideoTranslatedSegment[] {
+  const normalized = rawContent
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+
+  if (/^\s*Dialogue:/im.test(normalized)) {
+    return parseAssSubtitleContent(normalized, makeId);
+  }
+
+  const lines = normalized.split("\n");
+  const parsed: VideoTranslatedSegment[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+
+    if (
+      !trimmed ||
+      /^(WEBVTT|KIND:|LANGUAGE:)/i.test(trimmed) ||
+      /^(NOTE|STYLE|REGION)\b/i.test(trimmed)
+    ) {
+      if (/^(NOTE|STYLE|REGION)\b/i.test(trimmed)) {
+        while (i < lines.length && lines[i].trim() !== "") {
+          i += 1;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    if (!trimmed.includes("-->")) {
+      i += 1;
+      continue;
+    }
+
+    const [rawStart, rawEndPart] = trimmed.split("-->");
+    if (!rawStart || !rawEndPart) {
+      i += 1;
+      continue;
+    }
+
+    const rawEnd = rawEndPart.trim().split(/\s+/)[0] || "";
+    const startSec = parseSubtitleTimestampToSec(rawStart);
+    const endSecRaw = parseSubtitleTimestampToSec(rawEnd);
+    if (startSec === null || endSecRaw === null) {
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+    const textLines: string[] = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (!cur) {
+        i += 1;
+        break;
+      }
+      if (cur.includes("-->")) {
+        // Single-newline malformed SRT where cue number preceded next timestamp
+        if (
+          textLines.length > 0 &&
+          /^\d+$/.test(textLines[textLines.length - 1])
+        ) {
+          textLines.pop();
+        }
+        break;
+      }
+      textLines.push(cur);
+      i += 1;
+    }
+
+    const cleanedLines = textLines
+      .map((l) => decodeSubtitleEntitiesAndTags(l))
+      .filter(Boolean);
+
+    const joinedText = cleanedLines.join("\n").trim();
+    if (!joinedText) continue;
+
+    parsed.push({
+      id: makeId(),
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(Math.max(startSec + 0.05, endSecRaw).toFixed(3)),
+      originalText: joinedText,
+      translatedText: joinedText,
+    });
+  }
+
+  return parsed.sort((a, b) => a.startSec - b.startSec);
+}
+
+export interface TimelineEmptyGap {
+  id: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export type TimelineReviewReason =
+  | "untranslated"
+  | "wrong_script"
+  | "incomplete"
+  | "fragmented"
+  | "overlap";
+
+export interface TimelineSegmentReviewFlag {
+  segmentId: string;
+  startSec: number;
+  endSec: number;
+  reason: TimelineReviewReason;
+  needsAudioReextract: boolean;
+  needsRetranslateOnly: boolean;
+}
+
+export interface TimelineDiagnosticsResult {
+  gaps: TimelineEmptyGap[];
+  reviewSegments: TimelineSegmentReviewFlag[];
+  reviewById: Map<string, TimelineSegmentReviewFlag>;
+  gapsCount: number;
+  reviewCount: number;
+  totalIssuesCount: number;
+}
+
+function isRangeVerifiedSilent(
+  startSec: number,
+  endSec: number,
+  silentRanges: Array<{ startSec: number; endSec: number }>
+): boolean {
+  if (!silentRanges.length) return false;
+  const span = Math.max(0.1, endSec - startSec);
+  let covered = 0;
+  for (const s of silentRanges) {
+    const overlap = Math.max(0, Math.min(endSec, s.endSec) - Math.max(startSec, s.startSec));
+    covered += overlap;
+  }
+  return covered / span >= 0.72;
+}
+
+export function analyzeTimelineGapsAndReviewSegments(params: {
+  segments: VideoTranslatedSegment[];
+  totalDurationSec: number;
+  isArabicTarget: boolean;
+  usesArabicScript: boolean;
+  detectedSourceLanguage?: string;
+  targetPromptLabel?: string;
+  verifiedSilentRanges?: Array<{ startSec: number; endSec: number }>;
+  isImportedTrack?: boolean;
+}): TimelineDiagnosticsResult {
+  const {
+    segments,
+    totalDurationSec,
+    isArabicTarget,
+    usesArabicScript,
+    detectedSourceLanguage = "",
+    targetPromptLabel = "",
+    verifiedSilentRanges = [],
+    isImportedTrack = false,
+  } = params;
+
+  if (isImportedTrack) {
+    return {
+      gaps: [],
+      reviewSegments: [],
+      reviewById: new Map(),
+      gapsCount: 0,
+      reviewCount: 0,
+      totalIssuesCount: 0,
+    };
+  }
+
+  const sorted = [...segments].sort((a, b) => a.startSec - b.startSec);
+  const gaps: TimelineEmptyGap[] = [];
+  const reviewSegments: TimelineSegmentReviewFlag[] = [];
+  const reviewById = new Map<string, TimelineSegmentReviewFlag>();
+
+  if (totalDurationSec > 0 && sorted.length > 0) {
+    const first = sorted[0];
+    if (
+      first.startSec >= 2.2 &&
+      !isRangeVerifiedSilent(0, first.startSec, verifiedSilentRanges)
+    ) {
+      gaps.push({
+        id: `gap-lead-0`,
+        startSec: 0,
+        endSec: Number(first.startSec.toFixed(3)),
+        durationSec: Number(first.startSec.toFixed(3)),
+      });
+    }
+
+    let coveredMaxEnd = first.endSec;
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const next = sorted[i + 1];
+      if (next.startSec - coveredMaxEnd >= 1.8) {
+        const gStart = Number(coveredMaxEnd.toFixed(3));
+        const gEnd = Number(next.startSec.toFixed(3));
+        if (!isRangeVerifiedSilent(gStart, gEnd, verifiedSilentRanges)) {
+          gaps.push({
+            id: `gap-${i}-${gStart}`,
+            startSec: gStart,
+            endSec: gEnd,
+            durationSec: Number((gEnd - gStart).toFixed(3)),
+          });
+        }
+      }
+      coveredMaxEnd = Math.max(coveredMaxEnd, next.endSec);
+    }
+
+    if (
+      totalDurationSec - coveredMaxEnd >= 2.2 &&
+      !isRangeVerifiedSilent(coveredMaxEnd, totalDurationSec, verifiedSilentRanges)
+    ) {
+      const gStart = Number(coveredMaxEnd.toFixed(3));
+      const gEnd = Number(totalDurationSec.toFixed(3));
+      gaps.push({
+        id: `gap-tail-${gStart}`,
+        startSec: gStart,
+        endSec: gEnd,
+        durationSec: Number((gEnd - gStart).toFixed(3)),
+      });
+    }
+  }
+
+  const srcLower = detectedSourceLanguage.trim().toLowerCase();
+  const tgtLower = targetPromptLabel.trim().toLowerCase();
+  const sourceDiffersFromTarget = Boolean(
+    srcLower && tgtLower && !tgtLower.includes(srcLower) && !srcLower.includes(tgtLower)
+  );
+
+  for (let i = 0; i < sorted.length; i++) {
+    const seg = sorted[i];
+    const nextSeg = sorted[i + 1];
+    const orig = (seg.originalText || "").trim();
+    const trans = (seg.translatedText || "").trim();
+    const span = Math.max(0.05, seg.endSec - seg.startSec);
+
+    let flag: TimelineSegmentReviewFlag | null = null;
+
+    if (!trans || trans.length < 2) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "incomplete",
+        needsAudioReextract: !orig || orig.length < 2,
+        needsRetranslateOnly: Boolean(orig && orig.length >= 2),
+      };
+    } else if (isArabicTarget) {
+      const arabicMatches =
+        trans.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]/g) || [];
+      const latinMatches = trans.match(/[A-Za-z]/g) || [];
+      if (
+        (arabicMatches.length === 0 && /[A-Za-z]/.test(orig || trans)) ||
+        (latinMatches.length >= 10 && latinMatches.length > arabicMatches.length * 1.25)
+      ) {
+        flag = {
+          segmentId: seg.id,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          reason: "wrong_script",
+          needsAudioReextract: false,
+          needsRetranslateOnly: true,
+        };
+      }
+    } else if (!usesArabicScript && ARABIC_SCRIPT_CHAR_REGEX.test(trans)) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "wrong_script",
+        needsAudioReextract: false,
+        needsRetranslateOnly: true,
+      };
+    }
+
+    if (
+      !flag &&
+      sourceDiffersFromTarget &&
+      orig.length >= 10 &&
+      orig.toLowerCase() === trans.toLowerCase()
+    ) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "untranslated",
+        needsAudioReextract: false,
+        needsRetranslateOnly: true,
+      };
+    }
+
+    if (
+      !flag &&
+      (/(\?\?\?|\[inaudible\]|\[unclear\]|\[غير واضح\]|\[غير مفهوم\])/i.test(orig) ||
+        /(\?\?\?|\[inaudible\]|\[unclear\]|\[غير واضح\]|\[غير مفهوم\])/i.test(trans) ||
+        ((/(\.{3}|…)$/.test(orig) || /^(\.{3}|…)/.test(orig)) && orig.length < 24))
+    ) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "incomplete",
+        needsAudioReextract: true,
+        needsRetranslateOnly: false,
+      };
+    }
+
+    if (
+      !flag &&
+      nextSeg &&
+      seg.endSec > nextSeg.startSec + 0.18
+    ) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "overlap",
+        needsAudioReextract: true,
+        needsRetranslateOnly: false,
+      };
+    }
+
+    const origWordCount = orig.split(/\s+/).filter(Boolean).length;
+    if (
+      !flag &&
+      ((span < 0.6 && origWordCount <= 2 && orig.length <= 12) ||
+        (span > 8 && orig.length / span < 2.8))
+    ) {
+      flag = {
+        segmentId: seg.id,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        reason: "fragmented",
+        needsAudioReextract: true,
+        needsRetranslateOnly: false,
+      };
+    }
+
+    if (flag) {
+      reviewSegments.push(flag);
+      reviewById.set(seg.id, flag);
+    }
+  }
+
+  return {
+    gaps,
+    reviewSegments,
+    reviewById,
+    gapsCount: gaps.length,
+    reviewCount: reviewSegments.length,
+    totalIssuesCount: gaps.length + reviewSegments.length,
+  };
+}
+
+export function buildCoalescedAudioRepairWindows(
+  ranges: Array<{ startSec: number; endSec: number }>,
+  totalDurationSec: number,
+  padSec = 0.65,
+  mergeGapSec = 1.6
+): Array<{ startSec: number; endSec: number }> {
+  if (!ranges.length) return [];
+  const padded = ranges
+    .map((r) => ({
+      startSec: Math.max(0, r.startSec - padSec),
+      endSec:
+        totalDurationSec > 0
+          ? Math.min(totalDurationSec, r.endSec + padSec)
+          : r.endSec + padSec,
+    }))
+    .filter((r) => r.endSec > r.startSec + 0.2)
+    .sort((a, b) => a.startSec - b.startSec);
+
+  if (!padded.length) return [];
+  const merged: Array<{ startSec: number; endSec: number }> = [padded[0]];
+  for (let i = 1; i < padded.length; i++) {
+    const cur = padded[i];
+    const last = merged[merged.length - 1];
+    if (cur.startSec <= last.endSec + mergeGapSec) {
+      last.endSec = Math.max(last.endSec, cur.endSec);
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}

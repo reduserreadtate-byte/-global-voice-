@@ -303,11 +303,19 @@ function extractErrorDetails(err) {
   let status = 500;
   let rawMessage = "Unexpected API error";
   let statusText = "";
+  let errorCode = "";
+  let causeCode = "";
+  let causeMessage = "";
 
   if (err && typeof err === "object") {
     status = err.status || err.error?.code || 500;
     rawMessage = err.error?.message || err.message || rawMessage;
     statusText = err.error?.status || "";
+    errorCode = typeof err.code === "string" ? err.code : "";
+    if (err.cause && typeof err.cause === "object") {
+      causeCode = typeof err.cause.code === "string" ? err.cause.code : "";
+      causeMessage = typeof err.cause.message === "string" ? err.cause.message : "";
+    }
   }
 
   if (typeof rawMessage === "string" && rawMessage.trim().startsWith("{")) {
@@ -321,6 +329,16 @@ function extractErrorDetails(err) {
     } catch {
       // Keep original rawMessage
     }
+  }
+
+  const networkSignalText = `${rawMessage} ${errorCode} ${causeCode} ${causeMessage}`;
+  const isNetworkError =
+    /fetch failed|failed to fetch|econnreset|etimedout|enotfound|eai_again|econnrefused|epipe|socket hang up|und_err_socket|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout/i.test(
+      networkSignalText
+    );
+
+  if (isNetworkError && (!(status >= 400 && status < 500) || status === 408)) {
+    status = 503;
   }
 
   const isQuotaError =
@@ -357,17 +375,19 @@ function extractErrorDetails(err) {
     }
   }
 
-  const cleanMessage =
-    typeof rawMessage === "string" &&
-    /^\s*<(?:!doctype|html|head|body)/i.test(rawMessage)
-      ? "Upstream AI service returned a temporary error. Please retry."
-      : rawMessage;
+  let cleanMessage = rawMessage;
+  if (typeof rawMessage === "string" && /^\s*<(?:!doctype|html|head|body)/i.test(rawMessage)) {
+    cleanMessage = "Upstream AI service returned a temporary error. Please retry.";
+  } else if (isNetworkError) {
+    cleanMessage = "Unable to reach the AI service temporarily. Please retry in a moment.";
+  }
 
   return {
     status: status >= 400 && status < 600 ? status : 500,
     message: cleanMessage,
     isQuotaError,
     isDailyQuota,
+    isNetworkError,
     retryAfterText,
     retryAfterSeconds,
   };
@@ -389,7 +409,7 @@ function rethrowNormalizedError(err) {
   });
 }
 
-async function withRetry(fn, signal, maxAttempts = 2) {
+async function withRetry(fn, signal, maxAttempts = 3) {
   let lastError;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
@@ -402,9 +422,10 @@ async function withRetry(fn, signal, maxAttempts = 2) {
         throw new DOMException("Aborted", "AbortError");
       }
       lastError = err;
-      const { status, isDailyQuota, retryAfterSeconds } = extractErrorDetails(err);
+      const { status, isDailyQuota, isNetworkError, retryAfterSeconds } = extractErrorDetails(err);
       const retryable =
         status >= 500 ||
+        isNetworkError ||
         (status === 429 && !isDailyQuota && typeof retryAfterSeconds === "number" && retryAfterSeconds <= 4);
       if (!retryable || attempt === maxAttempts - 1) {
         throw err;
@@ -1431,8 +1452,12 @@ export function normalizeTranscribeMode(value) {
 
 function formatClockSec(totalSeconds) {
   const safe = Math.max(0, Math.floor(totalSeconds));
-  const mins = Math.floor(safe / 60);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
@@ -1444,7 +1469,7 @@ function parseClockToSeconds(clockText) {
   return 0;
 }
 
-function parseTranscriptSegmentsFromText(rawText, offsetSec, mode) {
+function parseTranscriptSegmentsFromText(rawText, offsetSec, mode, chunkDurationSec = 0) {
   const lines = rawText
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -1452,6 +1477,7 @@ function parseTranscriptSegmentsFromText(rawText, offsetSec, mode) {
 
   const segments = [];
   const shiftedLines = [];
+  let untimedSpeakerCount = 0;
 
   for (const line of lines) {
     const tsMatch = line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*(?:-|\|)?\s*(.+)$/);
@@ -1461,7 +1487,10 @@ function parseTranscriptSegmentsFromText(rawText, offsetSec, mode) {
       const body = tsMatch[2].trim();
       if (!body) continue;
 
-      const spkMatch = body.match(/^(Speaker\s*\d+|المتحدث\s*\d+|[^:]{1,24}):\s*(.+)$/i);
+      const spkMatch =
+        mode === "speakers"
+          ? body.match(/^(Speaker\s*\d+|المتحدث\s*\d+|[\p{L}\p{N}\s._-]{1,24}):\s*(.+)$/iu)
+          : body.match(/^(Speaker\s*\d+|المتحدث\s*\d+):\s*(.+)$/i);
       const speaker = spkMatch ? spkMatch[1].trim() : undefined;
       const textOnly = spkMatch ? spkMatch[2].trim() : body;
 
@@ -1479,21 +1508,51 @@ function parseTranscriptSegmentsFromText(rawText, offsetSec, mode) {
           : textOnly
       );
     } else {
-      const spkMatch = line.match(/^(Speaker\s*\d+|المتحدث\s*\d+):\s*(.+)$/i);
+      const spkMatch =
+        mode === "speakers"
+          ? line.match(/^(Speaker\s*\d+|المتحدث\s*\d+|[\p{L}\p{N}\s._-]{1,24}):\s*(.+)$/iu)
+          : line.match(/^(Speaker\s*\d+|المتحدث\s*\d+):\s*(.+)$/i);
       if (spkMatch) {
+        untimedSpeakerCount += 1;
         segments.push({
           startSec: Math.max(0, offsetSec),
           speaker: spkMatch[1].trim(),
           text: spkMatch[2].trim(),
+          _untimed: true,
         });
       }
       shiftedLines.push(line);
     }
   }
 
+  // Distribute untimed speaker turns across chunk duration so SRT export remains chronological
+  if (untimedSpeakerCount > 0 && chunkDurationSec > 0) {
+    const untimedIndices = [];
+    let totalChars = 0;
+    segments.forEach((seg, idx) => {
+      if (seg._untimed) {
+        untimedIndices.push(idx);
+        totalChars += Math.max(1, seg.text.length);
+      }
+    });
+    let cursor = Math.max(0, offsetSec);
+    const safeTotal = Math.max(1, totalChars);
+    for (const idx of untimedIndices) {
+      const seg = segments[idx];
+      seg.startSec = Number(cursor.toFixed(2));
+      cursor += (Math.max(1, seg.text.length) / safeTotal) * chunkDurationSec;
+    }
+  }
+
+  const cleanSegments = segments.map(({ startSec, speaker, text }) => ({
+    startSec,
+    ...(speaker ? { speaker } : {}),
+    text,
+  }));
+
   return {
     formattedText: shiftedLines.join("\n"),
-    segments,
+    segments: cleanSegments,
   };
 }
 
@@ -1523,6 +1582,18 @@ export async function transcribeMediaServer(params) {
       typeof params.chunkOffsetSec === "number" && Number.isFinite(params.chunkOffsetSec)
         ? Math.max(0, params.chunkOffsetSec)
         : 0;
+    const chunkDurationSec =
+      typeof params.chunkDurationSec === "number" && Number.isFinite(params.chunkDurationSec)
+        ? Math.max(0, params.chunkDurationSec)
+        : 0;
+    const previousContext =
+      typeof params.previousContext === "string"
+        ? params.previousContext.replace(/\s+/g, " ").trim().slice(-320)
+        : "";
+    const customTerms =
+      typeof params.customTerms === "string"
+        ? params.customTerms.replace(/\s+/g, " ").trim().slice(0, 450)
+        : "";
 
     const langHintLabel =
       params.languageHint && params.languageHint !== "auto" && LANGUAGE_GUIDANCE[params.languageHint]
@@ -1530,8 +1601,19 @@ export async function transcribeMediaServer(params) {
         : null;
 
     const langPrompt = langHintLabel
-      ? `The primary spoken language is likely ${langHintLabel}, but transcribe accurately in whatever language is actually spoken.`
-      : "Detect the spoken language automatically and transcribe in its native script.";
+      ? `The primary spoken language is likely ${langHintLabel}; if the speaker switches languages or uses loanwords, transcribe verbatim in the exact language spoken.`
+      : "Detect the spoken language automatically and transcribe verbatim in its native script (do not translate).";
+
+    const accuracyPrompt =
+      "Accuracy rules: Capture every spoken word faithfully including proper nouns, dates, numbers, and technical terms, using clean natural punctuation. Never summarize, paraphrase, or invent text. If a segment has only silence, background noise, or music with no clear speech, return an empty string for silent portions rather than guessing words.";
+
+    const termsPrompt = customTerms
+      ? `Domain glossary / names hint (use these exact spellings when heard in audio): ${customTerms}`
+      : "";
+
+    const continuityPrompt = previousContext
+      ? `Preceding transcript tail for continuity ONLY (DO NOT repeat any of this text; continue cleanly from where it ended and keep consistent speaker numbering & spelling): "${previousContext}"`
+      : "";
 
     let formatPrompt =
       "Output ONLY the clean verbatim transcript text of all spoken words, punctuated naturally with paragraph breaks. Do not add intros, commentary, or descriptions of music/silence.";
@@ -1543,6 +1625,14 @@ export async function transcribeMediaServer(params) {
         "Transcribe all spoken words verbatim and distinguish speakers whenever the voice changes, formatting each turn on its own line as `Speaker 1: ...` and `Speaker 2: ...` (or `Speaker 3: ...` if needed). Do not add intros or non-speech notes.";
     }
 
+    const promptSections = [
+      langPrompt,
+      accuracyPrompt,
+      termsPrompt,
+      continuityPrompt,
+      formatPrompt,
+    ].filter(Boolean);
+
     const mediaPart = {
       inlineData: {
         mimeType,
@@ -1550,7 +1640,7 @@ export async function transcribeMediaServer(params) {
       },
     };
     const promptPart = {
-      text: `${langPrompt}\n${formatPrompt}`,
+      text: promptSections.join("\n"),
     };
 
     const callHydrogenFallback = () =>
@@ -1563,7 +1653,7 @@ export async function transcribeMediaServer(params) {
             abortSignal: params.signal,
             ...(modelName === "gemini-4-hydrogen"
               ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
+              : { temperature: 0.1 }),
           },
         }),
       });
@@ -1581,6 +1671,7 @@ export async function transcribeMediaServer(params) {
               contents: { parts: [mediaPart, promptPart] },
               config: {
                 abortSignal: params.signal,
+                temperature: 0.1,
               },
             }),
           params.signal
@@ -1613,7 +1704,12 @@ export async function transcribeMediaServer(params) {
     }
 
     if (mode === "timestamps" || mode === "speakers") {
-      const parsedOut = parseTranscriptSegmentsFromText(rawOutput, offsetSec, mode);
+      const parsedOut = parseTranscriptSegmentsFromText(
+        rawOutput,
+        offsetSec,
+        mode,
+        chunkDurationSec
+      );
       return {
         text: parsedOut.formattedText || rawOutput,
         segments: parsedOut.segments,
@@ -1652,24 +1748,87 @@ function parseFlexibleTimestampSec(rawTs) {
   return total;
 }
 
+function cleanExtractedSubtitleText(raw) {
+  let text = String(raw || "")
+    .replace(/```[a-z]*\s*/gi, "")
+    .replace(/```/g, "")
+    .replace(/^\s*[-*•]+\s+/, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .trim();
+
+  // Strip bracketed/parenthesized non-speech stage directions
+  text = text
+    .replace(
+      /\[(?:music|silence|applause|laughter|noise|background\s*noise|inaudible|sound\s*effects?|موسيقى|صمت|تصفيق|ضحك|ضوضاء|مؤثرات\s*صوتية|غير\s*واضح)\]/gi,
+      " "
+    )
+    .replace(
+      /\((?:music|silence|applause|laughter|noise|inaudible|موسيقى|صمت|تصفيق|ضحك|ضوضاء|غير\s*واضح)\)/gi,
+      " "
+    )
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  return text;
+}
+
+function isNonSpeechHallucination(text) {
+  const clean = cleanExtractedSubtitleText(text)
+    .replace(/[.,!?؟،؛:"'()[\]{}…\-–—]/g, "")
+    .trim()
+    .toLowerCase();
+  if (!clean) return true;
+  return /^(?:music|silence|applause|laughter|noise|inaudible|no speech|no speech detected|empty audio|blank audio|sound effects?|موسيقى|صمت|تصفيق|ضحك|ضوضاء|لا يوجد كلام|لا يوجد صوت|لا يوجد كلام منطوق)$/i.test(
+    clean
+  );
+}
+
 function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
   const lines = String(rawText || "")
+    .replace(/```[a-z]*\s*/gi, "")
+    .replace(/```/g, "")
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line && !/^WEBVTT$/i.test(line));
+    .filter((line) => line && !/^WEBVTT(?:\b|$)/i.test(line));
 
   const parsed = [];
   const untimedLines = [];
 
-  for (const line of lines) {
-    const rangeMatch = line.match(
-      /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*(?:-->|–|—|-)\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.+)$/
-    );
+  const rangeHeaderRe =
+    /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*(?:-->|–|—|-)\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.*)$/;
+  const singleHeaderRe =
+    /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.*)$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\d{1,4}$/.test(line)) {
+      continue;
+    }
+
+    const rangeMatch = line.match(rangeHeaderRe);
     if (rangeMatch) {
       const s = parseFlexibleTimestampSec(rangeMatch[1]);
       const e = parseFlexibleTimestampSec(rangeMatch[2]);
-      const text = rangeMatch[3].trim();
-      if (!text) continue;
+      const parts = [];
+      if (rangeMatch[3]?.trim()) {
+        parts.push(rangeMatch[3].trim());
+      } else {
+        // Support multi-line SRT/VTT cue text on subsequent lines
+        while (i + 1 < lines.length) {
+          const nextLine = lines[i + 1];
+          if (
+            /^\d{1,4}$/.test(nextLine) ||
+            rangeHeaderRe.test(nextLine) ||
+            singleHeaderRe.test(nextLine)
+          ) {
+            break;
+          }
+          parts.push(nextLine);
+          i += 1;
+        }
+      }
+      const text = cleanExtractedSubtitleText(parts.join(" "));
+      if (!text || isNonSpeechHallucination(text)) continue;
       parsed.push({
         startSec: Math.max(0, offsetSec + s),
         endSec: e > s ? offsetSec + e : offsetSec + s + 3.0,
@@ -1678,13 +1837,28 @@ function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
       continue;
     }
 
-    const singleMatch = line.match(
-      /^\[?(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\]?\s*(?:-|\|)?\s*(.+)$/
-    );
+    const singleMatch = line.match(singleHeaderRe);
     if (singleMatch) {
       const s = parseFlexibleTimestampSec(singleMatch[1]);
-      const text = singleMatch[2].trim();
-      if (!text) continue;
+      const parts = [];
+      if (singleMatch[2]?.trim()) {
+        parts.push(singleMatch[2].trim());
+      } else {
+        while (i + 1 < lines.length) {
+          const nextLine = lines[i + 1];
+          if (
+            /^\d{1,4}$/.test(nextLine) ||
+            rangeHeaderRe.test(nextLine) ||
+            singleHeaderRe.test(nextLine)
+          ) {
+            break;
+          }
+          parts.push(nextLine);
+          i += 1;
+        }
+      }
+      const text = cleanExtractedSubtitleText(parts.join(" "));
+      if (!text || isNonSpeechHallucination(text)) continue;
       parsed.push({
         startSec: Math.max(0, offsetSec + s),
         endSec: -1,
@@ -1693,8 +1867,9 @@ function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
       continue;
     }
 
-    if (!/^\d+$/.test(line)) {
-      untimedLines.push(line);
+    const cleanUntimed = cleanExtractedSubtitleText(line);
+    if (cleanUntimed && !isNonSpeechHallucination(cleanUntimed)) {
+      untimedLines.push(cleanUntimed);
     }
   }
 
@@ -1749,7 +1924,7 @@ function sanitizeTargetLanguageLabel(rawLabel) {
   return trimmed;
 }
 
-const ARABIC_SCRIPT_CHARS_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
+const ARABIC_SCRIPT_CHARS_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]/;
 const ARABIC_SCRIPT_GLOBAL_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+(?:\s+[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]+)*/g;
 
 function targetUsesArabicScript(targetLabel) {
@@ -1781,6 +1956,38 @@ function stripStrayArabicWhenNonArabic(text, targetLabel) {
   return withoutArabic.length > 0 ? withoutArabic : clean;
 }
 
+function isArabicLanguageRequested(targetLabel) {
+  const lower = String(targetLabel || "").trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower === "ar" ||
+    lower === "arabic" ||
+    /\barabic\b/.test(lower) ||
+    lower.includes("عرب") ||
+    lower.includes("العربية")
+  );
+}
+
+function needsArabicTranslationRepair(translatedText, originalText, targetLabel) {
+  if (!isArabicLanguageRequested(targetLabel)) return false;
+  const trans = String(translatedText || "").trim();
+  if (!trans) return true;
+  const arabicChars =
+    trans.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]/g) || [];
+  const latinChars = trans.match(/[A-Za-z]/g) || [];
+  if (arabicChars.length === 0 && latinChars.length > 0) {
+    return true;
+  }
+  if (latinChars.length >= 10 && latinChars.length > arabicChars.length * 1.25) {
+    return true;
+  }
+  const orig = String(originalText || "").trim();
+  if (orig && trans.toLowerCase() === orig.toLowerCase() && /[A-Za-z]/.test(orig)) {
+    return true;
+  }
+  return false;
+}
+
 async function translateVideoSentencesWithHydrogen({
   ai,
   items,
@@ -1788,17 +1995,25 @@ async function translateVideoSentencesWithHydrogen({
   signal,
 }) {
   if (!items.length) {
-    return { detectedSourceLanguage: "", translationsByKey: new Map() };
+    return {
+      detectedSourceLanguage: "",
+      translationsByKey: new Map(),
+      refinedOriginalsByKey: new Map(),
+    };
   }
 
   const safeTarget = sanitizeTargetLanguageLabel(targetLanguageLabel);
+  const isArabicTarget = isArabicLanguageRequested(safeTarget);
   const allowArabicScript = targetUsesArabicScript(safeTarget);
-  const purityInstruction = allowArabicScript
-    ? `- Output every translation strictly in "${safeTarget}".`
-    : `- STRICT LANGUAGE PURITY: Output every translation EXCLUSIVELY in "${safeTarget}". Do NOT include any Arabic letters, Arabic translations, or bilingual notes.`;
+  const purityInstruction = isArabicTarget
+    ? `- MANDATORY ARABIC TARGET RULE: Every "text" value MUST be translated 100% into fluent Arabic script (${safeTarget}, العربية الفصحى). NEVER copy English/source sentences into "text" and NEVER leave sentences in English or Latin letters (translate all words/phrases into Arabic, transliterating proper names into Arabic script when appropriate). Use impeccable Arabic grammar, gender/number agreement, proper hamzas أ/إ/آ, ة/ه, ى/ي, and clean punctuation.`
+    : allowArabicScript
+    ? `- Output every "text" translation strictly in "${safeTarget}" with impeccable grammar, natural phrasing, and standard orthography.`
+    : `- STRICT LANGUAGE PURITY: Output every "text" translation EXCLUSIVELY in "${safeTarget}" with standard spelling and grammar. Do NOT include any Arabic letters, Arabic translations, or bilingual notes.`;
   const BATCH_SIZE = 70;
   let detectedSourceLanguage = "";
   const translationsByKey = new Map();
+  const refinedOriginalsByKey = new Map();
 
   for (let start = 0; start < items.length; start += BATCH_SIZE) {
     const slice = items.slice(start, start + BATCH_SIZE);
@@ -1811,20 +2026,22 @@ async function translateVideoSentencesWithHydrogen({
       ai,
       signal,
       buildRequest: (modelName) => ({
-        contents: `You are an expert real-time speech translator for video playback.
-1. Automatically detect the primary original spoken language of the sentences below and return its name concisely (e.g., "English", "Arabic", "Turkish", "French", "Spanish").
-2. Translate EVERY item cleanly into natural, fluent, easy-to-read "${safeTarget}" using its standard script.
+        contents: `You are an expert linguistic proofreader and speech translator for video subtitles.
+1. Automatically detect the primary original spoken language of the transcript lines below and return its name concisely (e.g., "English", "Arabic", "Turkish", "French", "Spanish").
+2. For EVERY item, output BOTH:
+   - "refinedOriginal": fix ONLY obvious speech-recognition typos, broken/merged words, missing Arabic hamzas (أ/إ/آ), ة/ه or ى/ي confusions, homophone slips clear from context, and basic punctuation in the original spoken language/script — strictly preserving the exact spoken words, dialect/language, numbers, and names WITHOUT paraphrasing or summarizing.
+   - "text": translate accurately and naturally into fluent, easy-to-read "${safeTarget}" using its standard script.
 - Keep the exact same "index" values and item count (${payload.length} items).
 - Preserve spoken nuance concisely without commentary, notes, or parentheses.
 ${purityInstruction}
-- If a line is already in "${safeTarget}", refine or preserve it cleanly in "${safeTarget}".
+- If a line is already in "${safeTarget}", refine any spelling/grammar errors cleanly in "${safeTarget}".
 
 Sentences JSON:
 ${JSON.stringify(payload)}`,
         config: {
           abortSignal: signal,
           ...(modelName === "gemini-4-hydrogen"
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
             : {}),
           responseMimeType: "application/json",
           responseSchema: {
@@ -1840,9 +2057,10 @@ ${JSON.stringify(payload)}`,
                   type: Type.OBJECT,
                   properties: {
                     index: { type: Type.NUMBER },
+                    refinedOriginal: { type: Type.STRING },
                     text: { type: Type.STRING },
                   },
-                  required: ["index", "text"],
+                  required: ["index", "refinedOriginal", "text"],
                 },
               },
             },
@@ -1862,15 +2080,106 @@ ${JSON.stringify(payload)}`,
         if (
           row &&
           typeof row.index === "number" &&
-          typeof row.text === "string" &&
-          row.text.trim() &&
           slice[row.index]
         ) {
-          translationsByKey.set(
-            slice[row.index].key,
-            stripStrayArabicWhenNonArabic(row.text.trim(), safeTarget)
-          );
+          const origRaw = slice[row.index].text;
+          const refined =
+            typeof row.refinedOriginal === "string"
+              ? cleanExtractedSubtitleText(row.refinedOriginal)
+              : "";
+          if (
+            refined &&
+            !isNonSpeechHallucination(refined) &&
+            refined.length <= Math.max(80, origRaw.length * 2.2)
+          ) {
+            refinedOriginalsByKey.set(slice[row.index].key, refined);
+          }
+
+          if (typeof row.text === "string" && row.text.trim()) {
+            const cleanTrans = cleanExtractedSubtitleText(row.text);
+            if (cleanTrans) {
+              translationsByKey.set(
+                slice[row.index].key,
+                stripStrayArabicWhenNonArabic(cleanTrans, safeTarget)
+              );
+            }
+          }
         }
+      }
+    }
+
+    // Repair any missing rows or rows that slipped through in English when Arabic was requested
+    const repairSlice = slice.filter((item) => {
+      const candidate = translationsByKey.get(item.key);
+      if (!candidate) return true;
+      return needsArabicTranslationRepair(candidate, item.text, safeTarget);
+    });
+
+    if (repairSlice.length > 0) {
+      try {
+        const repairPayload = repairSlice.map((item, idx) => ({
+          index: idx,
+          text: refinedOriginalsByKey.get(item.key) ?? item.text,
+        }));
+        const repairRes = await generateContentWithModelFallback({
+          ai,
+          signal,
+          buildRequest: (modelName) => ({
+            contents: `Translate EVERY item below 100% into natural, grammatically sound "${safeTarget}".
+${
+  isArabicTarget
+    ? "CRITICAL: You MUST write every translation in Arabic script (العربية الفصحى). NEVER return English or Latin sentences."
+    : ""
+}
+Return a JSON object with translations matching exact index values (${repairPayload.length} items):
+${JSON.stringify(repairPayload)}`,
+            config: {
+              abortSignal: signal,
+              ...(modelName === "gemini-4-hydrogen"
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+                : {}),
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  translations: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        index: { type: Type.NUMBER },
+                        text: { type: Type.STRING },
+                      },
+                      required: ["index", "text"],
+                    },
+                  },
+                },
+                required: ["translations"],
+              },
+            },
+          }),
+        });
+        const repairedJson = parseGeminiJsonResponse(repairRes.text, {});
+        if (Array.isArray(repairedJson.translations)) {
+          for (const row of repairedJson.translations) {
+            if (
+              row &&
+              typeof row.index === "number" &&
+              typeof row.text === "string" &&
+              repairSlice[row.index]
+            ) {
+              const cleanTrans = cleanExtractedSubtitleText(row.text);
+              if (cleanTrans) {
+                translationsByKey.set(
+                  repairSlice[row.index].key,
+                  stripStrayArabicWhenNonArabic(cleanTrans, safeTarget)
+                );
+              }
+            }
+          }
+        }
+      } catch {
+        // Keep primary translations if repair fails
       }
     }
   }
@@ -1878,7 +2187,91 @@ ${JSON.stringify(payload)}`,
   return {
     detectedSourceLanguage,
     translationsByKey,
+    refinedOriginalsByKey,
   };
+}
+
+function needsTargetLanguageRepair(
+  translatedText,
+  originalText,
+  targetLabel,
+  detectedSourceLanguage = ""
+) {
+  if (isArabicLanguageRequested(targetLabel)) {
+    return needsArabicTranslationRepair(translatedText, originalText, targetLabel);
+  }
+
+  const trans = String(translatedText || "").trim();
+  if (!trans || trans.length < 2) return true;
+
+  const allowArabic = targetUsesArabicScript(targetLabel);
+  if (!allowArabic && ARABIC_SCRIPT_CHARS_RE.test(trans)) {
+    return true;
+  }
+
+  const orig = String(originalText || "").trim();
+  const srcLower = String(detectedSourceLanguage || "").trim().toLowerCase();
+  const tgtLower = String(targetLabel || "").trim().toLowerCase();
+  const sourceDiffersFromTarget = Boolean(
+    srcLower &&
+      tgtLower &&
+      !tgtLower.includes(srcLower) &&
+      !srcLower.includes(tgtLower)
+  );
+  if (
+    sourceDiffersFromTarget &&
+    orig.length >= 8 &&
+    trans.toLowerCase() === orig.toLowerCase()
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+async function ensureTranslatedSegmentsMatchTargetLanguage({
+  ai,
+  segments,
+  safeTarget,
+  detectedSourceLanguage = "",
+  signal,
+}) {
+  if (!Array.isArray(segments) || segments.length === 0) return segments;
+
+  const repairItems = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (
+      needsTargetLanguageRepair(
+        seg.translatedText,
+        seg.originalText,
+        safeTarget,
+        detectedSourceLanguage
+      )
+    ) {
+      repairItems.push({
+        key: String(i),
+        text: seg.originalText || seg.translatedText,
+      });
+    }
+  }
+
+  if (repairItems.length === 0) return segments;
+
+  try {
+    const { translationsByKey } = await translateVideoSentencesWithHydrogen({
+      ai,
+      items: repairItems,
+      targetLanguageLabel: safeTarget,
+      signal,
+    });
+    return segments.map((seg, idx) => {
+      const fixed = translationsByKey.get(String(idx));
+      return fixed ? { ...seg, translatedText: fixed } : seg;
+    });
+  } catch {
+    return segments;
+  }
 }
 
 export async function translateLiveVideoAudioServer(params) {
@@ -1910,8 +2303,26 @@ export async function translateLiveVideoAudioServer(params) {
       typeof params.batchEndSec === "number" && Number.isFinite(params.batchEndSec)
         ? params.batchEndSec
         : batchStartSec + 4;
-    const batchDuration = Math.max(0.5, Math.min(30, rawBatchEnd - batchStartSec));
+    const batchDuration = Math.max(0.5, Math.min(35, rawBatchEnd - batchStartSec));
+    const wavDurationSec =
+      typeof params.wavDurationSec === "number" &&
+      Number.isFinite(params.wavDurationSec) &&
+      params.wavDurationSec > 0.4
+        ? Math.max(0.4, Math.min(30, params.wavDurationSec))
+        : batchDuration;
+    const timelineScale =
+      Math.abs(batchDuration - wavDurationSec) > 0.25
+        ? Math.max(0.4, Math.min(2.5, batchDuration / wavDurationSec))
+        : 1;
     const safeTarget = sanitizeTargetLanguageLabel(params.targetLanguageLabel);
+    const previousContext =
+      typeof params.previousContext === "string"
+        ? params.previousContext.replace(/\s+/g, " ").trim().slice(-280)
+        : "";
+
+    const continuityRule = previousContext
+      ? `4. CONTINUITY CONTEXT (DO NOT repeat or re-transcribe this prior text; use it ONLY for grammatical agreement, proper nouns, homophones, and continuing unfinished phrases cleanly): "${previousContext}"`
+      : "4. Capture complete words cleanly without truncating or guessing unclear syllables.";
 
     const response = await generateContentWithModelFallback({
       ai,
@@ -1926,14 +2337,25 @@ export async function translateLiveVideoAudioServer(params) {
               },
             },
             {
-              text: `Listen closely to this ${batchDuration.toFixed(
+              text: `Listen closely to this ${wavDurationSec.toFixed(
                 1
-              )}-second video audio segment.
+              )}-second audio clip and perform high-precision verbatim speech extraction + translation.
 1. Automatically detect the spoken language of the speaker(s) (return concisely, e.g., "English", "Arabic", "Turkish").
-2. Transcribe ONLY actual human speech into short natural sentence/clause segments with startOffsetSec and endOffsetSec relative to the start of this clip (0 to ${batchDuration.toFixed(
+2. First carefully transcribe ONLY actual human speech verbatim into short natural sentence/clause segments in "originalText" with audio-relative startOffsetSec and endOffsetSec (0 to ${wavDurationSec.toFixed(
                 1
-              )} seconds), and translate each segment naturally into "${safeTarget}" using its standard script.
-${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters, Arabic words, or bilingual explanations inside translatedText.\n`}4. CRITICAL: If this segment contains only silence, background music, sound effects, or unintelligible noise with no spoken words, return detectedSourceLanguage="" and an empty segments array []. Never invent words.`,
+              )} seconds):
+   - Use standard orthography and clean punctuation in the native spoken script (for Arabic: accurate hamzas أ/إ/آ, ة/ه, ى/ي, proper word spacing; for Latin scripts: exact spelling, apostrophes, numbers, and proper nouns).
+   - Never merge separate words, never split a word awkwardly, and never paraphrase or summarize what was spoken.
+3. Translate each segment 100% accurately and grammatically into natural "${safeTarget}" in "translatedText".
+${
+  isArabicLanguageRequested(safeTarget)
+    ? `   - MANDATORY ARABIC TARGET RULE: Output "translatedText" 100% in Arabic script (العربية الفصحى) with sound grammar, gender/number agreement, and accurate hamza/ة/ى spelling. NEVER copy English/source sentences into "translatedText".`
+    : targetUsesArabicScript(safeTarget)
+    ? `   - Ensure translations use sound grammar and standard native orthography in "${safeTarget}".`
+    : `   - STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters, Arabic words, or bilingual explanations inside translatedText.`
+}
+${continuityRule}
+5. CRITICAL: If this segment contains only silence, background music, sound effects, or unintelligible noise with no spoken words, return detectedSourceLanguage="" and segments=[]. Never emit [Music], (موسيقى), or invented words.`,
             },
           ],
         },
@@ -1985,32 +2407,57 @@ ${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output t
     if (Array.isArray(parsed.segments)) {
       for (const seg of parsed.segments) {
         if (!seg || typeof seg !== "object") continue;
-        const orig = typeof seg.originalText === "string" ? seg.originalText.trim() : "";
-        const rawTrans = typeof seg.translatedText === "string" ? seg.translatedText.trim() : orig;
-        const trans = stripStrayArabicWhenNonArabic(rawTrans, safeTarget);
+        const orig =
+          typeof seg.originalText === "string"
+            ? cleanExtractedSubtitleText(seg.originalText)
+            : "";
+        const rawTrans =
+          typeof seg.translatedText === "string"
+            ? cleanExtractedSubtitleText(seg.translatedText)
+            : orig;
+        if (isNonSpeechHallucination(orig) && isNonSpeechHallucination(rawTrans)) continue;
+
+        const trans = stripStrayArabicWhenNonArabic(rawTrans || orig, safeTarget);
         if (!orig && !trans) continue;
 
-        const relStart =
+        const rawRelStart =
           typeof seg.startOffsetSec === "number" && Number.isFinite(seg.startOffsetSec)
-            ? Math.max(0, Math.min(batchDuration - 0.1, seg.startOffsetSec))
+            ? Math.max(0, Math.min(wavDurationSec - 0.1, seg.startOffsetSec))
             : 0;
-        const relEndRaw =
+        const rawRelEnd =
           typeof seg.endOffsetSec === "number" && Number.isFinite(seg.endOffsetSec)
-            ? Math.max(relStart + 0.5, Math.min(batchDuration + 0.4, seg.endOffsetSec))
-            : Math.min(batchDuration, relStart + 2.5);
+            ? Math.max(rawRelStart + 0.35, Math.min(wavDurationSec + 0.35, seg.endOffsetSec))
+            : Math.min(wavDurationSec, rawRelStart + 2.5);
+
+        const scaledStart = Math.max(
+          0,
+          Math.min(Math.max(0, batchDuration - 0.15), rawRelStart * timelineScale)
+        );
+        const scaledEnd = Math.max(
+          scaledStart + 0.4,
+          Math.min(batchDuration + 0.4, rawRelEnd * timelineScale)
+        );
 
         outSegments.push({
-          startSec: Number((batchStartSec + relStart).toFixed(3)),
-          endSec: Number((batchStartSec + relEndRaw).toFixed(3)),
+          startSec: Number((batchStartSec + scaledStart).toFixed(3)),
+          endSec: Number((batchStartSec + scaledEnd).toFixed(3)),
           originalText: orig || trans,
           translatedText: trans || orig,
         });
       }
     }
 
+    const verifiedSegments = await ensureTranslatedSegmentsMatchTargetLanguage({
+      ai,
+      segments: outSegments,
+      safeTarget,
+      detectedSourceLanguage,
+      signal: params.signal,
+    });
+
     return {
       detectedSourceLanguage,
-      segments: outSegments,
+      segments: verifiedSegments,
     };
   } catch (err) {
     rethrowNormalizedError(err);
@@ -2046,6 +2493,10 @@ export async function analyzeHighAccuracyVideoServer(params) {
       typeof params.chunkDurationSec === "number" && Number.isFinite(params.chunkDurationSec)
         ? Math.max(0, params.chunkDurationSec)
         : 0;
+    const previousContext =
+      typeof params.previousContext === "string"
+        ? params.previousContext.replace(/\s+/g, " ").trim().slice(-280)
+        : "";
 
     const mediaPart = {
       inlineData: {
@@ -2053,9 +2504,14 @@ export async function analyzeHighAccuracyVideoServer(params) {
         data: cleanBase64,
       },
     };
+    const continuityHint = previousContext
+      ? `\nPreceding transcript tail for context ONLY (DO NOT repeat it; use it for spelling consistency and ongoing sentence grammar): "${previousContext}"`
+      : "";
     const promptPart = {
-      text: `Automatically detect the spoken language and transcribe EVERY spoken sentence/clause verbatim in its original language and native script with precise start and end timestamps.
-Format EVERY line strictly as:
+      text: `Automatically detect the spoken language and transcribe EVERY spoken sentence/clause verbatim in its original language and native script with strict spelling, proper punctuation, and precise start and end timestamps.
+- Apply accurate standard orthography (for Arabic: exact hamzas أ/إ/آ, ة/ه, ى/ي, proper spacing; for other languages: exact spelling, numbers, and proper nouns).
+- Never summarize, paraphrase, invent words, or output non-speech tags like [Music] or (موسيقى).${continuityHint}
+Format EVERY line strictly on one line as:
 [MM:SS.mmm --> MM:SS.mmm] spoken sentence
 Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, and output ONLY timed lines with no commentary. If there is no speech in this clip, return empty output.`,
     };
@@ -2065,6 +2521,9 @@ Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, an
     const runSinglePassTranscribeAndTranslate = async () => {
       const clipDurLabel =
         chunkDurationSec > 0 ? `${chunkDurationSec.toFixed(1)}-second ` : "";
+      const fallbackContinuity = previousContext
+        ? `4. CONTINUITY CONTEXT (DO NOT repeat this prior text; use it only for spelling consistency, proper nouns, and grammar): "${previousContext}"\n`
+        : "";
       const fallbackRes = await generateContentWithModelFallback({
         ai,
         signal: params.signal,
@@ -2073,17 +2532,23 @@ Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, an
             parts: [
               mediaPart,
               {
-                text: `Listen carefully to this ${clipDurLabel}audio clip.
+                text: `Listen carefully to this ${clipDurLabel}audio clip and perform high-accuracy speech extraction and translation.
 1. Automatically detect the spoken language of the speaker(s) (return concisely, e.g., "English", "Arabic", "Turkish").
-2. Break EVERY spoken sentence/clause into sequential timed segments with clip-relative timestamps startOffsetSec and endOffsetSec (starting from 0), include verbatim originalText in its native script, and translate each segment naturally into "${safeTarget}" in translatedText.
-${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters or bilingual Arabic notes inside translatedText.\n`}4. Avoid overlapping timestamps. If there is no spoken speech, return detectedSourceLanguage="" and segments=[].`,
+2. Break EVERY spoken sentence/clause into sequential timed segments with clip-relative timestamps startOffsetSec and endOffsetSec (starting from 0), include verbatim originalText in its native script with clean standard orthography (Arabic hamzas أ/إ/آ, ة/ه, ى/ي, exact numbers, proper nouns, natural punctuation), and translate each segment 100% into "${safeTarget}" in translatedText.
+${
+  isArabicLanguageRequested(safeTarget)
+    ? "   - MANDATORY ARABIC TARGET RULE: Output translatedText 100% in Arabic script (العربية الفصحى) with accurate grammar and spelling. NEVER copy English/source text into translatedText."
+    : targetUsesArabicScript(safeTarget)
+    ? "   - Ensure translatedText follows accurate grammar, natural phrasing, and standard orthography."
+    : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters or bilingual Arabic notes inside translatedText.\n`
+}${fallbackContinuity}5. Avoid overlapping timestamps and omit non-speech tags like [Music] or (موسيقى). If there is no spoken speech, return detectedSourceLanguage="" and segments=[].`,
               },
             ],
           },
           config: {
             abortSignal: params.signal,
             ...(modelName === "gemini-4-hydrogen"
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
               : {}),
             responseMimeType: "application/json",
             responseSchema: {
@@ -2124,27 +2589,49 @@ ${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output t
       if (Array.isArray(parsedJson.segments)) {
         for (const s of parsedJson.segments) {
           if (!s || typeof s !== "object") continue;
-          const orig = typeof s.originalText === "string" ? s.originalText.trim() : "";
-          const rawTrans = typeof s.translatedText === "string" ? s.translatedText.trim() : orig;
-          const trans = stripStrayArabicWhenNonArabic(rawTrans, safeTarget);
+          const orig =
+            typeof s.originalText === "string"
+              ? cleanExtractedSubtitleText(s.originalText)
+              : "";
+          const rawTrans =
+            typeof s.translatedText === "string"
+              ? cleanExtractedSubtitleText(s.translatedText)
+              : orig;
+          if (isNonSpeechHallucination(orig) && isNonSpeechHallucination(rawTrans)) continue;
+          const trans = stripStrayArabicWhenNonArabic(rawTrans || orig, safeTarget);
           if (!orig && !trans) continue;
-          const relStart =
+          const rawStart =
             typeof s.startOffsetSec === "number" && Number.isFinite(s.startOffsetSec)
               ? Math.max(0, s.startOffsetSec)
               : 0;
-          const relEnd =
+          const relStart =
+            chunkDurationSec > 0
+              ? Math.min(Math.max(0, chunkDurationSec - 0.15), rawStart)
+              : rawStart;
+          const rawEnd =
             typeof s.endOffsetSec === "number" && Number.isFinite(s.endOffsetSec)
-              ? Math.max(relStart + 0.5, s.endOffsetSec)
+              ? Math.max(relStart + 0.45, s.endOffsetSec)
               : relStart + 2.5;
+          const relEnd =
+            chunkDurationSec > 0
+              ? Math.min(chunkDurationSec + 0.45, rawEnd)
+              : rawEnd;
           items.push({
             startSec: Number((offsetSec + relStart).toFixed(3)),
-            endSec: Number((offsetSec + relEnd).toFixed(3)),
+            endSec: Number((offsetSec + Math.max(relStart + 0.4, relEnd)).toFixed(3)),
             originalText: orig || trans,
             translatedText: trans || orig,
           });
         }
       }
-      return { detectedSourceLanguage: detectedLang, segments: items };
+      const verifiedItems = await ensureTranslatedSegmentsMatchTargetLanguage({
+        ai,
+        segments: items,
+        safeTarget,
+        detectedSourceLanguage: detectedLang,
+        signal: params.signal,
+      });
+      return { detectedSourceLanguage: detectedLang, segments: verifiedItems };
     };
 
     if (isModelOnQuotaCooldown("gemini-3.5-transcribe") || mimeType.startsWith("video/")) {
@@ -2160,6 +2647,7 @@ ${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output t
             contents: { parts: [mediaPart, promptPart] },
             config: {
               abortSignal: params.signal,
+              temperature: 0.05,
             },
           }),
         params.signal
@@ -2194,7 +2682,7 @@ ${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output t
       };
     }
 
-    const { detectedSourceLanguage, translationsByKey } =
+    const { detectedSourceLanguage, translationsByKey, refinedOriginalsByKey } =
       await translateVideoSentencesWithHydrogen({
         ai,
         items: timedCues.map((cue, idx) => ({
@@ -2207,12 +2695,15 @@ ${targetUsesArabicScript(safeTarget) ? "" : `3. STRICT LANGUAGE PURITY: Output t
 
     return {
       detectedSourceLanguage,
-      segments: timedCues.map((cue, idx) => ({
-        startSec: cue.startSec,
-        endSec: cue.endSec,
-        originalText: cue.text,
-        translatedText: translationsByKey.get(String(idx)) ?? cue.text,
-      })),
+      segments: timedCues.map((cue, idx) => {
+        const refinedOrig = refinedOriginalsByKey.get(String(idx)) ?? cue.text;
+        return {
+          startSec: cue.startSec,
+          endSec: cue.endSec,
+          originalText: refinedOrig,
+          translatedText: translationsByKey.get(String(idx)) ?? refinedOrig,
+        };
+      }),
     };
   } catch (err) {
     rethrowNormalizedError(err);
@@ -2241,7 +2732,7 @@ export async function retranslateVideoSegmentsServer(params) {
       });
     }
 
-    const { detectedSourceLanguage, translationsByKey } =
+    const { detectedSourceLanguage, translationsByKey, refinedOriginalsByKey } =
       await translateVideoSentencesWithHydrogen({
         ai,
         items,
@@ -2253,6 +2744,7 @@ export async function retranslateVideoSegmentsServer(params) {
       detectedSourceLanguage,
       translations: items.map((item) => ({
         id: item.key,
+        originalText: refinedOriginalsByKey.get(item.key) ?? item.text,
         translatedText: translationsByKey.get(item.key) ?? item.text,
       })),
     };

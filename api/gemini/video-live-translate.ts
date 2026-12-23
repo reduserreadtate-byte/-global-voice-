@@ -59,6 +59,8 @@ export default async function handler(
       return;
     }
 
+    const previousContext = readOptionalString(body.previousContext, 400);
+
     if (action === "high-accuracy") {
       const chunkOffsetSec =
         typeof body.chunkOffsetSec === "number" && Number.isFinite(body.chunkOffsetSec)
@@ -75,6 +77,7 @@ export default async function handler(
         targetLanguageLabel,
         chunkOffsetSec,
         chunkDurationSec,
+        previousContext,
         signal: controller.signal,
       });
       sendJson(res, 200, result);
@@ -83,12 +86,16 @@ export default async function handler(
 
     const batchStartSec =
       typeof body.batchStartSec === "number" && Number.isFinite(body.batchStartSec)
-        ? body.batchStartSec
+        ? Math.max(0, body.batchStartSec)
         : 0;
     const batchEndSec =
       typeof body.batchEndSec === "number" && Number.isFinite(body.batchEndSec)
         ? body.batchEndSec
         : batchStartSec + 4;
+    const wavDurationSec =
+      typeof body.wavDurationSec === "number" && Number.isFinite(body.wavDurationSec)
+        ? body.wavDurationSec
+        : undefined;
 
     const result = await translateLiveVideoAudioServer({
       audioBase64,
@@ -96,6 +103,8 @@ export default async function handler(
       targetLanguageLabel,
       batchStartSec,
       batchEndSec,
+      wavDurationSec,
+      previousContext,
       signal: controller.signal,
     });
     sendJson(res, 200, result);
