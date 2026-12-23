@@ -1933,11 +1933,282 @@ function isNonSpeechHallucination(text) {
   );
 }
 
-function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
-  const lines = String(rawText || "")
+const ABBREVIATION_END_RE =
+  /(?:^|\s)(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Vs|Etc|Approx|No|Vol|Fig|Ch|Jan|Feb|Mar|Apr|Aug|Sep|Sept|Oct|Nov|Dec|U\.S|U\.K|e\.g|i\.e|a\.m|p\.m|د|أ|م|ص|ج|هـ|إلخ)\.$/i;
+
+function countWordsInText(text) {
+  return String(text || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+function splitLongClauseAtBoundary(clause, maxChars = 110, maxWords = 18) {
+  const clean = String(clause || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const words = clean.split(" ");
+  if (clean.length <= maxChars && words.length <= maxWords) {
+    return [clean];
+  }
+
+  const out = [];
+  const queue = [clean];
+  let guard = 0;
+
+  while (queue.length > 0 && guard < 40) {
+    guard += 1;
+    const item = queue.shift().trim();
+    if (!item) continue;
+    const itemWords = item.split(/\s+/).filter(Boolean);
+    if (item.length <= maxChars && itemWords.length <= maxWords) {
+      out.push(item);
+      continue;
+    }
+
+    const midChar = item.length / 2;
+    let splitPos = -1;
+
+    // 1) Prefer comma / semicolon / colon / dash closest to midpoint
+    const punctPositions = [];
+    for (let i = 1; i < item.length - 1; i++) {
+      const ch = item[i];
+      if (
+        (ch === "،" || ch === "," || ch === "؛" || ch === ";" || ch === ":" || ch === "—" || ch === "–") &&
+        item[i + 1] === " "
+      ) {
+        const left = item.slice(0, i + 1).trim();
+        const right = item.slice(i + 1).trim();
+        if (left.length >= Math.min(18, item.length * 0.22) && right.length >= Math.min(18, item.length * 0.22)) {
+          punctPositions.push({ pos: i + 1, dist: Math.abs(i + 1 - midChar) });
+        }
+      }
+    }
+    if (punctPositions.length > 0) {
+      punctPositions.sort((a, b) => a.dist - b.dist);
+      splitPos = punctPositions[0].pos;
+    }
+
+    // 2) Fallback: natural conjunction near midpoint
+    if (splitPos === -1) {
+      const conjRe =
+        /\s+(?=(?:ولكن|لكن|لأن|حيث|الذي|التي|الذين|عندما|بينما|وبعد|وقبل|كما|ثم|أو|because|however|although|which|while|where|when|after|before|and|but|so|or|that|ve|ama|çünkü|fakat|ancak|ile)\s+)/gi;
+      const conjPositions = [];
+      let m;
+      while ((m = conjRe.exec(item)) !== null) {
+        const pos = m.index;
+        if (pos >= Math.min(18, item.length * 0.24) && item.length - pos >= Math.min(18, item.length * 0.24)) {
+          conjPositions.push({ pos, dist: Math.abs(pos - midChar) });
+        }
+      }
+      if (conjPositions.length > 0) {
+        conjPositions.sort((a, b) => a.dist - b.dist);
+        splitPos = conjPositions[0].pos;
+      }
+    }
+
+    // 3) Last resort: word boundary closest to midpoint
+    if (splitPos === -1 && itemWords.length >= 2) {
+      const midWord = Math.ceil(itemWords.length / 2);
+      const left = itemWords.slice(0, midWord).join(" ");
+      const right = itemWords.slice(midWord).join(" ");
+      queue.unshift(right);
+      queue.unshift(left);
+      continue;
+    }
+
+    if (splitPos > 0 && splitPos < item.length) {
+      const left = item.slice(0, splitPos).trim();
+      const right = item.slice(splitPos).trim();
+      if (left && right) {
+        queue.unshift(right);
+        queue.unshift(left);
+        continue;
+      }
+    }
+
+    out.push(item);
+  }
+
+  return out;
+}
+
+function splitTextIntoSubtitleSentences(rawText, options = {}) {
+  const maxChars = options.maxChars ?? 110;
+  const maxWords = options.maxWords ?? 18;
+  const cleaned = String(rawText || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+  if (!cleaned) return [];
+
+  const lineParts = cleaned
+    .split(/\n+/)
+    .map((line) => cleanExtractedSubtitleText(line))
+    .filter((line) => line && !isNonSpeechHallucination(line));
+
+  const sentences = [];
+  for (const line of lineParts) {
+    // Split on sentence-ending punctuation followed by whitespace (respecting abbreviations/decimals)
+    const tokens = line.split(/(?<=[.!?؟۔。！？…])\s+/);
+    let buf = "";
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i].trim();
+      if (!tok) continue;
+      buf = buf ? `${buf} ${tok}` : tok;
+      const isLast = i === tokens.length - 1;
+      const nextTok = tokens[i + 1] || "";
+      const looksLikeAbbrev = ABBREVIATION_END_RE.test(buf);
+      const looksLikeInitial = /(?:^|\s)[A-Za-z]\.$/.test(buf) && /^[A-Z]/.test(nextTok);
+      if (isLast || (!looksLikeAbbrev && !looksLikeInitial)) {
+        sentences.push(buf);
+        buf = "";
+      }
+    }
+    if (buf) sentences.push(buf);
+  }
+
+  const balanced = [];
+  for (const sentence of sentences) {
+    const pieces = splitLongClauseAtBoundary(sentence, maxChars, maxWords);
+    for (const p of pieces) {
+      if (p && !isNonSpeechHallucination(p)) {
+        balanced.push(p);
+      }
+    }
+  }
+
+  // Merge tiny orphan fragments (e.g., 1-word tail) into previous cue if still short
+  const merged = [];
+  for (const piece of balanced) {
+    const words = countWordsInText(piece);
+    if (
+      merged.length > 0 &&
+      (piece.length < 8 || words === 1) &&
+      !/(?:[.!?؟۔。！？])$/.test(merged[merged.length - 1]) &&
+      merged[merged.length - 1].length + 1 + piece.length <= maxChars
+    ) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} ${piece}`.trim();
+    } else {
+      merged.push(piece);
+    }
+  }
+
+  return merged;
+}
+
+function normalizeInlineSubtitleLines(rawText) {
+  let text = String(rawText || "")
     .replace(/```[a-z]*\s*/gi, "")
     .replace(/```/g, "")
-    .split(/\r?\n/)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+
+  // Insert line breaks before inline timestamp ranges like "...text [00:03.200 --> 00:06.100] next"
+  text = text.replace(
+    /([^\n])\s+(?=\[?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*(?:-->|–|—|-)\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\]?)/g,
+    "$1\n"
+  );
+  // Insert line breaks before inline bracketed single timestamps like "...text [00:04] next"
+  text = text.replace(/([^\n])\s+(?=\[\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\])/g, "$1\n");
+  return text;
+}
+
+function hasExplicitSubtitleTimestamps(rawText) {
+  const text = String(rawText || "");
+  return /\[?\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*(?:-->|–|—|-)\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\]?|\[\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\]/.test(
+    text
+  );
+}
+
+function normalizeChronologicalCueTimings(cues, maxClipEnd = Infinity) {
+  const sorted = [...cues]
+    .filter((c) => c && c.text && !isNonSpeechHallucination(c.text))
+    .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  return sorted.map((cue, idx) => {
+    const startSec = Number(Math.max(0, cue.startSec).toFixed(3));
+    const nextStart = sorted[idx + 1]?.startSec;
+    let endSec = cue.endSec;
+
+    if (!Number.isFinite(endSec) || endSec <= startSec) {
+      if (nextStart && nextStart > startSec) {
+        endSec = Math.min(nextStart - 0.04, startSec + 6);
+      } else {
+        endSec = startSec + Math.min(5, Math.max(1.8, cue.text.length / 14));
+      }
+    }
+    if (Number.isFinite(maxClipEnd) && endSec > maxClipEnd) {
+      endSec = Math.max(startSec + 0.5, maxClipEnd);
+    }
+    if (typeof nextStart === "number" && nextStart > startSec + 0.4 && endSec > nextStart - 0.03) {
+      endSec = Math.max(startSec + 0.4, nextStart - 0.03);
+    }
+
+    return {
+      ...cue,
+      startSec,
+      endSec: Number(Math.max(startSec + 0.4, endSec).toFixed(3)),
+    };
+  });
+}
+
+function splitOversizedTimedCues(cues, maxClipEnd = Infinity) {
+  const ordered = normalizeChronologicalCueTimings(cues, maxClipEnd);
+  const expanded = [];
+
+  for (const cue of ordered) {
+    const duration = Math.max(0.5, cue.endSec - cue.startSec);
+    const words = countWordsInText(cue.text);
+    const hasMultiSentence =
+      /[.!?؟۔。！？]\s+\S/.test(cue.text) || cue.text.includes("\n");
+    const isOversized =
+      hasMultiSentence ||
+      (duration >= 8.5 && words >= 16) ||
+      cue.text.length >= 120 ||
+      words >= 20;
+
+    if (!isOversized) {
+      expanded.push(cue);
+      continue;
+    }
+
+    const parts = splitTextIntoSubtitleSentences(cue.text, {
+      maxChars: 105,
+      maxWords: 17,
+    });
+    if (parts.length <= 1) {
+      expanded.push(cue);
+      continue;
+    }
+
+    const totalWeight = parts.reduce((sum, p) => sum + Math.max(4, p.length), 0);
+    let cursor = cue.startSec;
+    const endBound = cue.endSec;
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const share = Math.max(4, part.length) / totalWeight;
+      const isLast = i === parts.length - 1;
+      const rawEnd = isLast ? endBound : cursor + duration * share;
+      const partStart = Number(cursor.toFixed(3));
+      const partEnd = Number(Math.max(partStart + 0.45, isLast ? endBound : Math.min(endBound - 0.02, rawEnd)).toFixed(3));
+      expanded.push({
+        startSec: partStart,
+        endSec: partEnd,
+        text: part,
+      });
+      cursor = rawEnd;
+    }
+  }
+
+  return normalizeChronologicalCueTimings(expanded, maxClipEnd);
+}
+
+function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec, options = {}) {
+  const { splitOversized = true } = options;
+  const normalizedRaw = normalizeInlineSubtitleLines(rawText);
+  const lines = normalizedRaw
+    .split(/\n/)
     .map((line) => line.trim())
     .filter((line) => line && !/^WEBVTT(?:\b|$)/i.test(line));
 
@@ -2023,45 +2294,175 @@ function parseTimedSubtitleCues(rawText, offsetSec, chunkDurationSec) {
     }
   }
 
-  if (parsed.length === 0 && untimedLines.length > 0) {
-    const totalDur =
-      chunkDurationSec && chunkDurationSec > 1 ? chunkDurationSec : untimedLines.length * 3.5;
-    const step = Math.max(1.8, totalDur / untimedLines.length);
-    return untimedLines.map((text, i) => ({
-      startSec: Number((offsetSec + i * step).toFixed(3)),
-      endSec: Number((offsetSec + Math.min(totalDur, (i + 1) * step)).toFixed(3)),
-      text,
-    }));
-  }
-
   const maxClipEnd =
     chunkDurationSec && chunkDurationSec > 0 ? offsetSec + chunkDurationSec : Infinity;
 
-  return parsed.map((cue, idx) => {
-    const startSec = Number(cue.startSec.toFixed(3));
-    const nextStart = parsed[idx + 1]?.startSec;
-    let endSec = cue.endSec;
+  if (parsed.length === 0 && untimedLines.length > 0) {
+    const sentences = splitTextIntoSubtitleSentences(untimedLines.join("\n"), {
+      maxChars: 105,
+      maxWords: 17,
+    });
+    if (sentences.length === 0) return [];
+    const totalDur =
+      chunkDurationSec && chunkDurationSec > 1 ? chunkDurationSec : sentences.length * 3.2;
+    const totalWeight = sentences.reduce((sum, s) => sum + Math.max(4, s.length), 0);
+    let cursor = offsetSec;
+    return normalizeChronologicalCueTimings(
+      sentences.map((text, idx) => {
+        const isLast = idx === sentences.length - 1;
+        const span = totalDur * (Math.max(4, text.length) / totalWeight);
+        const startSec = Number(cursor.toFixed(3));
+        const endSec = Number((isLast ? offsetSec + totalDur : cursor + span).toFixed(3));
+        cursor += span;
+        return {
+          startSec,
+          endSec: Math.max(startSec + 0.5, endSec),
+          text,
+        };
+      }),
+      maxClipEnd
+    );
+  }
 
-    if (endSec <= startSec) {
-      if (nextStart && nextStart > startSec) {
-        endSec = Math.min(nextStart - 0.05, startSec + 6);
-      } else {
-        endSec = startSec + Math.min(5, Math.max(2, cue.text.length / 14));
+  if (!splitOversized) {
+    return normalizeChronologicalCueTimings(parsed, maxClipEnd);
+  }
+  return splitOversizedTimedCues(parsed, maxClipEnd);
+}
+
+async function splitAndOrderTranslatedSegments({
+  ai,
+  segments,
+  targetLanguageLabel,
+  maxClipEnd = Infinity,
+  signal,
+}) {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+
+  const ordered = normalizeChronologicalCueTimings(
+    segments.map((s) => ({
+      ...s,
+      text: s.originalText || s.translatedText || "",
+    })),
+    maxClipEnd
+  );
+
+  const result = [];
+  const needsRetranslateIndices = [];
+
+  for (const seg of ordered) {
+    const orig = cleanExtractedSubtitleText(seg.originalText || "");
+    const trans = cleanExtractedSubtitleText(seg.translatedText || "");
+    const duration = Math.max(0.5, seg.endSec - seg.startSec);
+    const origWords = countWordsInText(orig);
+    const transWords = countWordsInText(trans);
+    const hasMulti =
+      /[.!?؟۔。！？]\s+\S/.test(orig) ||
+      /[.!?؟۔。！？]\s+\S/.test(trans) ||
+      orig.includes("\n") ||
+      trans.includes("\n");
+    const isOversized =
+      hasMulti ||
+      (duration >= 8.5 && (origWords >= 16 || transWords >= 16)) ||
+      orig.length >= 120 ||
+      trans.length >= 120;
+
+    if (!isOversized) {
+      result.push({
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        originalText: orig || trans,
+        translatedText: trans || orig,
+      });
+      continue;
+    }
+
+    const origParts = splitTextIntoSubtitleSentences(orig, { maxChars: 105, maxWords: 17 });
+    const transParts = splitTextIntoSubtitleSentences(trans, { maxChars: 105, maxWords: 17 });
+
+    if (origParts.length <= 1 && transParts.length <= 1) {
+      result.push({
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        originalText: orig || trans,
+        translatedText: trans || orig,
+      });
+      continue;
+    }
+
+    const pairCount = origParts.length >= 2 ? origParts.length : transParts.length;
+    const lockstepMatch = origParts.length === transParts.length && origParts.length >= 2;
+    const weightSource = origParts.length >= 2 ? origParts : transParts;
+    const totalWeight = weightSource.reduce((sum, p) => sum + Math.max(4, p.length), 0);
+    let cursor = seg.startSec;
+
+    for (let i = 0; i < pairCount; i++) {
+      const share = Math.max(4, weightSource[i].length) / totalWeight;
+      const isLast = i === pairCount - 1;
+      const rawEnd = isLast ? seg.endSec : cursor + duration * share;
+      const startSec = Number(cursor.toFixed(3));
+      const endSec = Number(
+        Math.max(startSec + 0.45, isLast ? seg.endSec : Math.min(seg.endSec - 0.02, rawEnd)).toFixed(3)
+      );
+
+      const partOrig = origParts.length >= 2 ? origParts[i] : transParts[i];
+      const partTrans = lockstepMatch
+        ? transParts[i]
+        : origParts.length >= 2
+        ? origParts[i]
+        : transParts[i];
+
+      const outIdx = result.length;
+      result.push({
+        startSec,
+        endSec,
+        originalText: partOrig,
+        translatedText: partTrans,
+      });
+      if (!lockstepMatch && origParts.length >= 2) {
+        needsRetranslateIndices.push(outIdx);
       }
+      cursor = rawEnd;
     }
-    if (Number.isFinite(maxClipEnd) && endSec > maxClipEnd) {
-      endSec = Math.max(startSec + 0.6, maxClipEnd);
-    }
-    if (nextStart && endSec > nextStart) {
-      endSec = Math.max(startSec + 0.5, nextStart - 0.04);
-    }
+  }
 
-    return {
-      startSec,
-      endSec: Number(Math.max(startSec + 0.5, endSec).toFixed(3)),
-      text: cue.text,
-    };
-  });
+  if (needsRetranslateIndices.length > 0 && needsRetranslateIndices.length <= 40) {
+    try {
+      const { translationsByKey } = await translateVideoSentencesWithHydrogen({
+        ai,
+        items: needsRetranslateIndices.map((idx) => ({
+          key: String(idx),
+          text: result[idx].originalText,
+        })),
+        targetLanguageLabel,
+        signal,
+      });
+      for (const idx of needsRetranslateIndices) {
+        const translated = translationsByKey.get(String(idx));
+        if (translated) {
+          result[idx].translatedText = translated;
+        }
+      }
+    } catch {
+      // Keep original text fallback if targeted split retranslation fails
+    }
+  }
+
+  return normalizeChronologicalCueTimings(
+    result.map((s) => ({
+      startSec: s.startSec,
+      endSec: s.endSec,
+      originalText: s.originalText,
+      translatedText: s.translatedText,
+      text: s.originalText,
+    })),
+    maxClipEnd
+  ).map(({ startSec, endSec, originalText, translatedText }) => ({
+    startSec,
+    endSec,
+    originalText,
+    translatedText,
+  }));
 }
 
 function sanitizeTargetLanguageLabel(rawLabel) {
@@ -2735,15 +3136,21 @@ export async function analyzeHighAccuracyVideoServer(params) {
       ? `\nPreceding transcript tail for context ONLY (DO NOT repeat it; use it for spelling consistency and ongoing sentence grammar): "${previousContext}"`
       : "";
     const promptPart = {
-      text: `Automatically detect the spoken language and transcribe EVERY spoken sentence/clause verbatim in its original language and native script with strict spelling, proper punctuation, and precise start and end timestamps.
+      text: `Automatically detect the spoken language and transcribe EVERY spoken sentence verbatim in its original language and native script with strict spelling, proper punctuation, and precise start and end timestamps.
 - Apply accurate standard orthography (for Arabic: exact hamzas أ/إ/آ, ة/ه, ى/ي, proper spacing; for other languages: exact spelling, numbers, and proper nouns).
 - Never summarize, paraphrase, invent words, or output non-speech tags like [Music] or (موسيقى).${continuityHint}
-Format EVERY line strictly on one line as:
-[MM:SS.mmm --> MM:SS.mmm] spoken sentence
-Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, and output ONLY timed lines with no commentary. If there is no speech in this clip, return empty output.`,
+CRITICAL SEGMENTATION & ORDERING RULES:
+- Put EACH short spoken sentence or natural clause (ideally 1.5–6 seconds, max 12–16 words) on its OWN separate line.
+- NEVER combine multiple sentences or the entire audio clip onto one line.
+- Always insert a newline character (\\n) after EVERY cue line.
+- Keep all timestamps strictly in ascending chronological order with no overlapping ranges.
+Format EVERY line strictly as:
+[MM:SS.mmm --> MM:SS.mmm] one short spoken sentence
+Use clip-relative timestamps starting at 00:00.000 and output ONLY timed lines with no commentary. If there is no speech in this clip, return empty output.`,
     };
 
     const safeTarget = sanitizeTargetLanguageLabel(params.targetLanguageLabel);
+    const maxClipEnd = chunkDurationSec > 0 ? offsetSec + chunkDurationSec + 0.45 : Infinity;
 
     const runSinglePassTranscribeAndTranslate = async () => {
       const clipDurLabel =
@@ -2759,12 +3166,17 @@ Use clip-relative timestamps starting at 00:00.000, avoid overlapping ranges, an
             parts: [
               mediaPart,
               {
-                text: `Listen carefully to this ${clipDurLabel}audio clip and perform high-accuracy speech extraction and translation.
+                text: `Listen carefully to this ${clipDurLabel}audio clip and perform high-accuracy sentence-by-sentence speech extraction and translation.
 1. Automatically detect the spoken language of the speaker(s) (return concisely, e.g., "English", "Arabic", "Turkish").
-2. Break EVERY spoken sentence/clause into sequential timed segments with clip-relative timestamps startOffsetSec and endOffsetSec (starting from 0), include verbatim originalText in its native script with clean standard orthography (Arabic hamzas أ/إ/آ, ة/ه, ى/ي, exact numbers, proper nouns, natural punctuation), and translate each segment 100% into "${safeTarget}" in translatedText.
+2. Split EVERY spoken sentence or natural clause into its OWN short sequential item inside "segments":
+   - Each item MUST contain ONLY ONE short sentence or clause (ideally 1.5–6 seconds, max 12–16 words / ~85 characters).
+   - NEVER merge multiple sentences or the whole clip into one single segment.
+   - Provide accurate clip-relative startOffsetSec and endOffsetSec (starting from 0), strictly sorted in chronological order with no overlaps.
+   - Include verbatim originalText in its native script with clean standard orthography (Arabic hamzas أ/إ/آ, ة/ه, ى/ي, exact numbers, proper nouns, natural punctuation).
+   - Translate each segment 100% accurately and fluently into "${safeTarget}" in translatedText.
 ${
   isArabicLanguageRequested(safeTarget)
-    ? "   - MANDATORY ARABIC TARGET RULE: Output translatedText 100% in Arabic script (العربية الفصحى) with accurate grammar and spelling. NEVER copy English/source text into translatedText."
+    ? "   - MANDATORY ARABIC TARGET RULE: Output translatedText 100% in Arabic script (العربية الفصحى) with accurate grammar, gender/number agreement, and spelling. NEVER copy English/source text into translatedText."
     : targetUsesArabicScript(safeTarget)
     ? "   - Ensure translatedText follows accurate grammar, natural phrasing, and standard orthography."
     : `3. STRICT LANGUAGE PURITY: Output translatedText EXCLUSIVELY in "${safeTarget}". NEVER include Arabic letters or bilingual Arabic notes inside translatedText.\n`
@@ -2872,14 +3284,33 @@ ${
         }
       }
 
-      const verifiedItems = await ensureTranslatedSegmentsMatchTargetLanguage({
+      const splitItems = await splitAndOrderTranslatedSegments({
         ai,
         segments: items.filter((_, idx) => corrections.get(idx) !== ""),
+        targetLanguageLabel: params.targetLanguageLabel,
+        maxClipEnd,
+        signal: params.signal,
+      });
+
+      const verifiedItems = await ensureTranslatedSegmentsMatchTargetLanguage({
+        ai,
+        segments: splitItems,
         safeTarget,
         detectedSourceLanguage: detectedLang,
         signal: params.signal,
       });
-      return { detectedSourceLanguage: detectedLang, segments: verifiedItems };
+      return {
+        detectedSourceLanguage: detectedLang,
+        segments: normalizeChronologicalCueTimings(
+          verifiedItems.map((s) => ({ ...s, text: s.originalText || s.translatedText })),
+          maxClipEnd
+        ).map(({ startSec, endSec, originalText, translatedText }) => ({
+          startSec,
+          endSec,
+          originalText,
+          translatedText,
+        })),
+      };
     };
 
     if (isModelOnQuotaCooldown("gemini-3.5-transcribe") || mimeType.startsWith("video/")) {
@@ -2931,13 +3362,42 @@ ${
     }
 
     const rawTranscript = (response.text ?? "").trim();
-    const timedCues = parseTimedSubtitleCues(rawTranscript, offsetSec, chunkDurationSec);
-    if (timedCues.length === 0) {
+    if (!rawTranscript) {
       return {
         detectedSourceLanguage: "",
         segments: [],
       };
     }
+
+    const hadTimestamps = hasExplicitSubtitleTimestamps(rawTranscript);
+    const rawTimedCues = parseTimedSubtitleCues(rawTranscript, offsetSec, chunkDurationSec, {
+      splitOversized: false,
+    });
+    if (rawTimedCues.length === 0) {
+      return {
+        detectedSourceLanguage: "",
+        segments: [],
+      };
+    }
+
+    // If gemini-3.5-transcribe returned un-timestamped wall text or a giant merged block,
+    // use the structured audio-aligned JSON pass for accurate per-sentence timestamps & ordering.
+    const totalWords = rawTimedCues.reduce((sum, cue) => sum + countWordsInText(cue.text), 0);
+    const maxCueDuration = rawTimedCues.reduce(
+      (max, cue) => Math.max(max, cue.endSec - cue.startSec),
+      0
+    );
+    const poorlySegmented =
+      (!hadTimestamps && chunkDurationSec >= 8 && totalWords >= 12) ||
+      (rawTimedCues.length === 1 && chunkDurationSec >= 12 && totalWords >= 18) ||
+      (maxCueDuration >= 18 && totalWords >= 26 && rawTimedCues.length <= 2) ||
+      (maxCueDuration >= 24 && totalWords >= 36);
+
+    if (poorlySegmented) {
+      return await runSinglePassTranscribeAndTranslate();
+    }
+
+    const timedCues = splitOversizedTimedCues(rawTimedCues, maxClipEnd);
 
     const corrections = await verifyTranscriptWithAudio({
       ai,
@@ -2945,9 +3405,12 @@ ${
       lines: timedCues.map((cue) => cue.text),
       signal: params.signal,
     });
-    const checkedCues = timedCues
-      .map((cue, idx) => ({ ...cue, text: corrections.get(idx) ?? cue.text }))
-      .filter((cue) => cue.text);
+    const checkedCues = splitOversizedTimedCues(
+      timedCues
+        .map((cue, idx) => ({ ...cue, text: corrections.get(idx) ?? cue.text }))
+        .filter((cue) => cue.text),
+      maxClipEnd
+    );
 
     const { detectedSourceLanguage, translationsByKey, refinedOriginalsByKey } =
       await translateVideoSentencesWithHydrogen({
@@ -2960,17 +3423,43 @@ ${
         signal: params.signal,
       });
 
+    const initialSegments = checkedCues.map((cue, idx) => {
+      const refinedOrig = refinedOriginalsByKey.get(String(idx)) ?? cue.text;
+      return {
+        startSec: cue.startSec,
+        endSec: cue.endSec,
+        originalText: refinedOrig,
+        translatedText: translationsByKey.get(String(idx)) ?? refinedOrig,
+      };
+    });
+
+    const orderedSplitSegments = await splitAndOrderTranslatedSegments({
+      ai,
+      segments: initialSegments,
+      targetLanguageLabel: params.targetLanguageLabel,
+      maxClipEnd,
+      signal: params.signal,
+    });
+
+    const verifiedSegments = await ensureTranslatedSegmentsMatchTargetLanguage({
+      ai,
+      segments: orderedSplitSegments,
+      safeTarget,
+      detectedSourceLanguage,
+      signal: params.signal,
+    });
+
     return {
       detectedSourceLanguage,
-      segments: checkedCues.map((cue, idx) => {
-        const refinedOrig = refinedOriginalsByKey.get(String(idx)) ?? cue.text;
-        return {
-          startSec: cue.startSec,
-          endSec: cue.endSec,
-          originalText: refinedOrig,
-          translatedText: translationsByKey.get(String(idx)) ?? refinedOrig,
-        };
-      }),
+      segments: normalizeChronologicalCueTimings(
+        verifiedSegments.map((s) => ({ ...s, text: s.originalText || s.translatedText })),
+        maxClipEnd
+      ).map(({ startSec, endSec, originalText, translatedText }) => ({
+        startSec,
+        endSec,
+        originalText,
+        translatedText,
+      })),
     };
   } catch (err) {
     rethrowNormalizedError(err);

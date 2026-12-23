@@ -457,6 +457,7 @@ export function TranscriptPanel({
             const isActive = activeSegment?.id === seg.id;
             const isEditing = editingSegmentId === seg.id;
             const rowNeedsReview = timelineDiagnostics.reviewById.has(seg.id);
+            const rowOrderIndex = segments.findIndex((item) => item.id === seg.id);
             const rowText = formatSegmentCaption(seg);
             const rowDir = detectTextDirection(
               rowText,
@@ -483,6 +484,11 @@ export function TranscriptPanel({
               >
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <div className="flex items-center gap-2 min-w-0">
+                    {rowOrderIndex >= 0 && (
+                      <span className="font-mono text-[10px] font-medium tabular-nums text-slate-400 dark:text-zinc-500 select-none shrink-0">
+                        {rowOrderIndex + 1}.
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => onJumpToSegment(seg)}

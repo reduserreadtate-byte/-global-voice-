@@ -1196,7 +1196,7 @@ export function mergeTranslatedSegments(
   }
 
   const sorted = [...filteredExisting, ...additions].sort(
-    (a, b) => a.startSec - b.startSec
+    (a, b) => a.startSec - b.startSec || a.endSec - b.endSec
   );
 
   // Prevent adjacent segment timestamp overlaps so timeline blocks & cues stay crisp
