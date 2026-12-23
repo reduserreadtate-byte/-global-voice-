@@ -1,53 +1,90 @@
-import type { Response } from "express";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { EmotionId, LanguageId, PaceId } from "../src/data/studioPresets";
 
-export function createRequestAbortController(res: Response): AbortController;
-export function readOptionalString(value: unknown, maxLen?: number): string | undefined;
-export function normalizeLanguageId(value: unknown): string;
-export function normalizeEmotionId(value: unknown): string;
-export function normalizePaceId(value: unknown): string;
-export function normalizePolishGoal(value: unknown): string;
-export function normalizeTranscribeMode(value: unknown): string;
-export function sendRouteError(res: Response, err: unknown): void;
+export type GeminiErrorCode = "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
 
-export interface VideoSegmentOutput {
-  startSec: number;
-  endSec: number;
-  originalText: string;
-  translatedText: string;
+export declare class GeminiServerError extends Error {
+  status: number;
+  code: GeminiErrorCode;
+  retryAfter?: string;
+  constructor(params: {
+    message: string;
+    status: number;
+    code: GeminiErrorCode;
+    retryAfter?: string;
+  });
 }
 
-export function translateTextServer(params: {
-  text: string;
-  targetLanguage: string;
-  signal?: AbortSignal;
-}): Promise<{ translatedText: string; targetLanguage: string }>;
+export declare const MAX_TOTAL_TRANSLATE_CHARS: number;
+export declare const MAX_TTS_CHUNK_CHARS: number;
 
-export function polishScriptServer(params: {
-  text: string;
-  language: string;
-  emotion: string;
-  goal: string;
-  signal?: AbortSignal;
-}): Promise<{ polishedText: string }>;
+export declare function normalizeLanguageId(value: unknown): LanguageId;
+export declare function normalizeEmotionId(value: unknown): EmotionId;
+export declare function normalizePaceId(value: unknown): PaceId;
+export declare function readOptionalString(value: unknown, maxLen: number): string | undefined;
 
-export function previewVoiceServer(params: {
-  language: string;
+export declare function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown
+): void;
+
+export declare function sendRouteError(res: ServerResponse, err: unknown): void;
+
+export declare function createRequestAbortController(
+  res: ServerResponse
+): AbortController;
+
+export declare function readJsonBody(
+  req: IncomingMessage & { body?: unknown },
+  maxBytes?: number
+): Promise<Record<string, unknown>>;
+
+export declare function translateTextServer(params: {
+  text: string;
+  targetLanguage: LanguageId;
+  signal?: AbortSignal;
+}): Promise<{
+  translatedText: string;
+  transliteration: string;
+  detectedSourceLanguage: string;
+}>;
+
+export declare function previewVoiceServer(params: {
+  language: LanguageId;
   voiceName: string;
   voicePersonaHint?: string;
-  emotion: string;
-  pace: string;
+  emotion: EmotionId;
+  pace: PaceId;
   customStyle?: string;
   isCustomVoice?: boolean;
   signal?: AbortSignal;
-}): Promise<{ audioBase64: string; mimeType: string; durationSec: number }>;
+}): Promise<{
+  audioBase64: string;
+  previewText: string;
+}>;
 
-export function synthesizeSpeechServer(params: {
+export type PolishGoal = "pauses" | "documentary" | "diacritics";
+
+export declare function normalizePolishGoal(value: unknown): PolishGoal;
+
+export declare function polishScriptServer(params: {
   text: string;
-  language: string;
+  language: LanguageId;
+  emotion: EmotionId;
+  goal: PolishGoal;
+  signal?: AbortSignal;
+}): Promise<{
+  polishedText: string;
+}>;
+
+export declare function synthesizeSpeechServer(params: {
+  text: string;
+  language: LanguageId;
   voiceName: string;
   voicePersonaHint?: string;
-  emotion: string;
-  pace: string;
+  emotion: EmotionId;
+  pace: PaceId;
   style?: string;
   mode: "single" | "dialogue";
   isCustomVoice?: boolean;
@@ -57,50 +94,74 @@ export function synthesizeSpeechServer(params: {
   speaker2VoicePersonaHint?: string;
   speaker2Text?: string;
   signal?: AbortSignal;
-}): Promise<{ audioBase64: string; mimeType: string; durationSec: number; chunksUsed: number }>;
+}): Promise<{
+  audioBase64: string;
+  modelUsed: string;
+}>;
 
-export function transcribeMediaServer(params: {
+export type TranscribeMode = "clean" | "timestamps" | "speakers";
+
+export interface TranscribeSegment {
+  startSec: number;
+  speaker?: string;
+  text: string;
+}
+
+export declare function normalizeTranscribeMode(value: unknown): TranscribeMode;
+
+export declare function transcribeMediaServer(params: {
   audioBase64: string;
   mimeType?: string;
-  languageHint: string;
-  mode: string;
+  languageHint?: LanguageId | "auto";
+  mode?: TranscribeMode;
   chunkOffsetSec?: number;
-  chunkDurationSec?: number;
-  previousContext?: string;
-  customTerms?: string;
   signal?: AbortSignal;
 }): Promise<{
   text: string;
-  segments: Array<{ startSec: number; endSec: number; text: string }>;
-  detectedLanguage: string;
+  segments: TranscribeSegment[];
 }>;
 
-export function retranslateVideoSegmentsServer(params: {
-  segments: Array<{ id: string; originalText: string }>;
+export interface VideoTranslatedSegmentPayload {
+  startSec: number;
+  endSec: number;
+  originalText: string;
+  translatedText: string;
+}
+
+export declare function translateLiveVideoAudioServer(params: {
+  audioBase64: string;
+  mimeType?: string;
+  targetLanguageLabel: string;
+  batchStartSec?: number;
+  batchEndSec?: number;
+  wavDurationSec?: number;
+  previousContext?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  segments: VideoTranslatedSegmentPayload[];
+}>;
+
+export declare function analyzeHighAccuracyVideoServer(params: {
+  audioBase64: string;
+  mimeType?: string;
+  targetLanguageLabel: string;
+  chunkOffsetSec?: number;
+  chunkDurationSec?: number;
+  previousContext?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  detectedSourceLanguage: string;
+  segments: VideoTranslatedSegmentPayload[];
+}>;
+
+export declare function retranslateVideoSegmentsServer(params: {
+  segments: { id: string; originalText: string }[];
   targetLanguageLabel: string;
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;
-  translations: Array<{ id: string; originalText?: string; translatedText: string }>;
+  translations: { id: string; originalText?: string; translatedText: string }[];
 }>;
 
-export function translateLiveVideoAudioServer(params: {
-  audioBase64: string;
-  mimeType?: string;
-  targetLanguageLabel: string;
-  batchStartSec: number;
-  batchEndSec: number;
-  wavDurationSec?: number;
-  previousContext?: string;
-  signal?: AbortSignal;
-}): Promise<{ detectedSourceLanguage: string; segments: VideoSegmentOutput[] }>;
 
-export function analyzeHighAccuracyVideoServer(params: {
-  audioBase64: string;
-  mimeType?: string;
-  targetLanguageLabel: string;
-  chunkOffsetSec: number;
-  chunkDurationSec: number;
-  previousContext?: string;
-  signal?: AbortSignal;
-}): Promise<{ detectedSourceLanguage: string; segments: VideoSegmentOutput[] }>;

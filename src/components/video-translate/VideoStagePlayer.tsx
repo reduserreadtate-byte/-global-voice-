@@ -1,570 +1,911 @@
-import React, { useRef } from "react";
 import {
-  FileText,
+  useState,
+  type CSSProperties,
+  type DragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+  type SyntheticEvent,
+} from "react";
+import {
+  Captions,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  FileUp,
+  Film,
+  Languages,
   Maximize2,
   Minimize2,
-  Pause,
-  Play,
   Repeat,
   RotateCcw,
-  RotateCw,
   SlidersHorizontal,
-  Upload,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import type { UiLang } from "../../data/studioPresets";
-import type { CaptionPosition, CaptionVisualStyle } from "../../utils/videoExportWithCaptions";
+import type { VideoTranslatedSegment } from "../../services/geminiService";
+import type { CaptionOverlayStyle } from "../../utils/videoExportWithCaptions";
 import {
-  detectTextDirection,
   formatVideoClock,
-  type TimelineDiagnostics,
-  type TimelineSegmentLike,
+  type SmartTrackingState,
+  type TimelineDiagnosticsResult,
 } from "../../utils/videoLiveAudio";
 import { SpeechTimelineBar } from "./SpeechTimelineBar";
 
-export type CaptionDisplayMode = "translated" | "bilingual" | "original" | "hidden";
-
 interface VideoStagePlayerProps {
   uiLang: UiLang;
-  videoRef: React.RefObject<HTMLVideoElement | null>;
-  stageRef: React.RefObject<HTMLDivElement | null>;
-  videoSrc: string;
-  videoTitle: string;
-  isPlaying: boolean;
-  isMuted: boolean;
-  isFullscreen: boolean;
+  activeVideoSrc: string | null;
+  sourceMode: "local" | "url";
+  isDragOver: boolean;
+  isStageFullscreen: boolean;
+  playerStageStyle?: CSSProperties;
+  videoDurationSec: number;
   currentTimeSec: number;
-  durationSec: number;
   playbackRate: number;
-  activeSegment: TimelineSegmentLike | null;
-  upcomingSegment: TimelineSegmentLike | null;
-  wordProgress: number;
-  segments: TimelineSegmentLike[];
-  diagnostics: TimelineDiagnostics;
-  syncOffsetSec: number;
-  captionMode: CaptionDisplayMode;
-  captionPosition: CaptionPosition;
-  captionStyle: CaptionVisualStyle;
-  captionSizeScale: number;
+  loopSentence: boolean;
+  showCaptionBar: boolean;
+  showOriginalText: boolean;
+  captionDisplayMode: "on_video" | "below_video" | "both";
+  overlayPosition: "bottom" | "top";
+  captionStyle: CaptionOverlayStyle;
+  captionFontSize: "sm" | "md" | "lg";
   wordFollow: boolean;
-  showAppearance: boolean;
-  isRepairing: boolean;
-  canRepair: boolean;
-  loopActiveCue: boolean;
-  onToggleLoopActiveCue: () => void;
-  onToggleAppearance: () => void;
-  onSelectVideoFile: (file: File) => void;
-  onSelectSubtitleFile: (file: File) => void;
-  onTogglePlay: () => void;
-  onToggleMute: () => void;
+  syncOffsetSec: number;
+  isImportedSubtitles: boolean;
+  importedSubtitleFileName: string;
+  targetCaptionLabel: string;
+  isArabicTarget: boolean;
+  liveStatus: string;
+  hasSegments: boolean;
+  segments: VideoTranslatedSegment[];
+  smartTracking: SmartTrackingState;
+  activeSegment: VideoTranslatedSegment | null;
+  activeDisplayedText: string;
+  activeCaptionWords: string[];
+  captionDirection: "rtl" | "ltr";
+  sourceDirection: "rtl" | "ltr";
+  captionFontSizeClass: string;
+  timelineDiagnostics: TimelineDiagnosticsResult;
+  timelineHoverTip: { sec: number; pct: number } | null;
+  isRepairingTimeline: boolean;
+  isAnalyzingAccurate: boolean;
+  hasCorsIssue: boolean;
+  labels: {
+    dropPrompt: string;
+    dropActivePrompt: string;
+    orDropSubtitles: string;
+    importSrtBtn: string;
+    fullscreenBtn: string;
+    exitFullscreenBtn: string;
+    timelineLabel: string;
+    gapTooltipPrefix: string;
+    repairTimelineHint: string;
+    repairTimelineBtn: string;
+    repairingBtn: string;
+    prevBtn: string;
+    replayBtn: string;
+    nextBtn: string;
+    loopSentenceBtn: string;
+    showOriginalLabel: string;
+    toggleBarShow: string;
+    toggleBarHide: string;
+    appearanceSettingsBtn: string;
+    displayModeLabel: string;
+    displayOnVideo: string;
+    displayBelow: string;
+    displayBoth: string;
+    captionPositionLabel: string;
+    posBottom: string;
+    posTop: string;
+    captionStyleLabel: string;
+    styleBox: string;
+    styleCinema: string;
+    styleOutline: string;
+    captionSizeLabel: string;
+    sizeSmall: string;
+    sizeMedium: string;
+    sizeLarge: string;
+    wordFollowLabel: string;
+    syncLabel: string;
+    importedStatus: string;
+    captionSilent: string;
+    captionWaiting: string;
+    nextCueLabel: string;
+    shortcutsHint: string;
+  };
+  playerStageRef: RefObject<HTMLDivElement | null>;
+  videoRef: RefObject<HTMLVideoElement | null>;
+  timelineTrackRef: RefObject<HTMLDivElement | null>;
+  timelineNeedleRef: RefObject<HTMLSpanElement | null>;
+  timelineClockRef: RefObject<HTMLSpanElement | null>;
+  overlayWordsWrapRef: RefObject<HTMLParagraphElement | null>;
+  belowWordsWrapRef: RefObject<HTMLParagraphElement | null>;
+  overlayProgressBarRef: RefObject<HTMLDivElement | null>;
+  belowProgressBarRef: RefObject<HTMLDivElement | null>;
+  canShowOriginalForSegment: (seg: VideoTranslatedSegment | null) => boolean;
+  formatSegmentCaption: (seg: VideoTranslatedSegment | null) => string;
+  onDragOver: (e: DragEvent<HTMLDivElement>) => void;
+  onDragLeave: () => void;
+  onDrop: (e: DragEvent<HTMLDivElement>) => void;
+  onPickVideoFile: () => void;
+  onPickSubtitleFile: () => void;
+  onStageKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => void;
+  onLoadedMetadata: (e: SyntheticEvent<HTMLVideoElement>) => void;
+  onTimeUpdate: (e: SyntheticEvent<HTMLVideoElement>) => void;
+  onPlay: () => void;
+  onPause: () => void;
+  onVolumeChange: (e: SyntheticEvent<HTMLVideoElement>) => void;
+  onSeeking: () => void;
+  onSeeked: () => void;
+  onEnded: () => void;
+  onError: () => void;
   onToggleFullscreen: () => void;
-  onSeek: (sec: number) => void;
-  onCyclePlaybackRate: () => void;
-  onSyncOffsetChange: (offset: number) => void;
-  onCaptionModeChange: (mode: CaptionDisplayMode) => void;
-  onCaptionPositionChange: (pos: CaptionPosition) => void;
-  onCaptionStyleChange: (style: CaptionVisualStyle) => void;
-  onCaptionSizeChange: (scale: number) => void;
-  onWordFollowChange: (enabled: boolean) => void;
-  onRepairTimeline: () => void;
+  onTimelinePointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onTimelinePointerMove: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onTimelinePointerUp: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onTimelinePointerCancel: () => void;
+  onTimelinePointerLeave: () => void;
+  onTimelineKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => void;
+  onRepairAll: () => void;
+  onStepSentence: (direction: -1 | 0 | 1) => void;
+  onToggleLoopSentence: () => void;
+  onChangePlaybackRate: (rate: number) => void;
+  onToggleShowOriginal: () => void;
+  onToggleShowCaptionBar: () => void;
+  onChangeCaptionDisplayMode: (mode: "on_video" | "below_video" | "both") => void;
+  onChangeOverlayPosition: (pos: "bottom" | "top") => void;
+  onChangeCaptionStyle: (style: CaptionOverlayStyle) => void;
+  onChangeCaptionFontSize: (size: "sm" | "md" | "lg") => void;
+  onToggleWordFollow: () => void;
+  onNudgeSyncOffset: (delta: number | null) => void;
 }
 
-export const VideoStagePlayer: React.FC<VideoStagePlayerProps> = ({
+export function VideoStagePlayer({
   uiLang,
-  videoRef,
-  stageRef,
-  videoSrc,
-  videoTitle,
-  isPlaying,
-  isMuted,
-  isFullscreen,
+  activeVideoSrc,
+  sourceMode,
+  isDragOver,
+  isStageFullscreen,
+  playerStageStyle,
+  videoDurationSec,
   currentTimeSec,
-  durationSec,
   playbackRate,
-  activeSegment,
-  upcomingSegment,
-  wordProgress,
-  segments,
-  diagnostics,
-  syncOffsetSec,
-  captionMode,
-  captionPosition,
+  loopSentence,
+  showCaptionBar,
+  showOriginalText,
+  captionDisplayMode,
+  overlayPosition,
   captionStyle,
-  captionSizeScale,
+  captionFontSize,
   wordFollow,
-  showAppearance,
-  isRepairing,
-  canRepair,
-  loopActiveCue,
-  onToggleLoopActiveCue,
-  onToggleAppearance,
-  onSelectVideoFile,
-  onSelectSubtitleFile,
-  onTogglePlay,
-  onToggleMute,
+  syncOffsetSec,
+  isImportedSubtitles,
+  importedSubtitleFileName,
+  targetCaptionLabel,
+  isArabicTarget,
+  liveStatus,
+  hasSegments,
+  segments,
+  smartTracking,
+  activeSegment,
+  activeDisplayedText,
+  activeCaptionWords,
+  captionDirection,
+  sourceDirection,
+  captionFontSizeClass,
+  timelineDiagnostics,
+  timelineHoverTip,
+  isRepairingTimeline,
+  isAnalyzingAccurate,
+  hasCorsIssue,
+  labels,
+  playerStageRef,
+  videoRef,
+  timelineTrackRef,
+  timelineNeedleRef,
+  timelineClockRef,
+  overlayWordsWrapRef,
+  belowWordsWrapRef,
+  overlayProgressBarRef,
+  belowProgressBarRef,
+  canShowOriginalForSegment,
+  formatSegmentCaption,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  onPickVideoFile,
+  onPickSubtitleFile,
+  onStageKeyDown,
+  onLoadedMetadata,
+  onTimeUpdate,
+  onPlay,
+  onPause,
+  onVolumeChange,
+  onSeeking,
+  onSeeked,
+  onEnded,
+  onError,
   onToggleFullscreen,
-  onSeek,
-  onCyclePlaybackRate,
-  onSyncOffsetChange,
-  onCaptionModeChange,
-  onCaptionPositionChange,
-  onCaptionStyleChange,
-  onCaptionSizeChange,
-  onWordFollowChange,
-  onRepairTimeline,
-}) => {
-  const isAr = uiLang === "ar";
-  const videoInputRef = useRef<HTMLInputElement | null>(null);
-  const subInputRef = useRef<HTMLInputElement | null>(null);
+  onTimelinePointerDown,
+  onTimelinePointerMove,
+  onTimelinePointerUp,
+  onTimelinePointerCancel,
+  onTimelinePointerLeave,
+  onTimelineKeyDown,
+  onRepairAll,
+  onStepSentence,
+  onToggleLoopSentence,
+  onChangePlaybackRate,
+  onToggleShowOriginal,
+  onToggleShowCaptionBar,
+  onChangeCaptionDisplayMode,
+  onChangeOverlayPosition,
+  onChangeCaptionStyle,
+  onChangeCaptionFontSize,
+  onToggleWordFollow,
+  onNudgeSyncOffset,
+}: VideoStagePlayerProps) {
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const files = Array.from(e.dataTransfer.files || []);
-    for (const file of files) {
-      if (/\.(srt|vtt|ass|ssa)$/i.test(file.name)) {
-        onSelectSubtitleFile(file);
-      } else if (file.type.startsWith("video/") || /\.(mp4|webm|mov|mkv|m4v|avi)$/i.test(file.name)) {
-        onSelectVideoFile(file);
-      }
-    }
-  };
-
-  const renderTranslatedCaptionText = (text: string) => {
-    const clean = text.trim();
-    if (!clean) return null;
-    if (!wordFollow) {
-      return <span className="whitespace-pre-line">{clean}</span>;
-    }
-
-    const lines = clean.split("\n");
-    const allWords = clean.split(/\s+/).filter(Boolean);
-    const activeCount = Math.max(1, Math.round(wordProgress * allWords.length));
-    let runningIdx = 0;
-
+  if (!activeVideoSrc) {
     return (
-      <>
-        {lines.map((line, lIdx) => {
-          const words = line.split(/\s+/).filter(Boolean);
-          return (
-            <span key={lIdx} className="block">
-              {words.map((w, wIdx) => {
-                const idx = runningIdx;
-                runningIdx += 1;
-                const lit = idx < activeCount;
-                return (
-                  <span
-                    key={`${lIdx}-${wIdx}`}
-                    className={
-                      lit
-                        ? "text-white transition-colors duration-100"
-                        : "text-white/55 transition-colors duration-100"
-                    }
-                  >
-                    {w}
-                    {wIdx < words.length - 1 ? " " : ""}
-                  </span>
-                );
-              })}
-            </span>
-          );
-        })}
-      </>
+      <div
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        className={`min-h-[360px] flex-1 border-2 border-dashed rounded-xl p-8 flex flex-col items-center justify-center text-center transition-colors ${
+          isDragOver
+            ? "border-teal-600 dark:border-emerald-400 bg-teal-50/70 dark:bg-emerald-950/40"
+            : "border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:border-teal-600/60 dark:hover:border-emerald-500/50"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={onPickVideoFile}
+          className="flex flex-col items-center justify-center text-center cursor-pointer group focus:outline-none"
+        >
+          <span className="w-12 h-12 rounded-xl bg-teal-50 dark:bg-emerald-950/60 text-teal-700 dark:text-emerald-400 flex items-center justify-center mb-3 group-hover:scale-105 transition-transform">
+            <Film className="w-6 h-6" />
+          </span>
+          <span className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+            {isDragOver ? labels.dropActivePrompt : labels.dropPrompt}
+          </span>
+          <span className="mt-1 text-xs text-slate-500 dark:text-zinc-400 font-mono">
+            MP4 · WebM · MOV · MKV
+          </span>
+        </button>
+
+        <div className="mt-5 pt-4 border-t border-slate-100 dark:border-zinc-800/90 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+          <span>{labels.orDropSubtitles}</span>
+          <button
+            type="button"
+            onClick={onPickSubtitleFile}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/50 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200/80 dark:border-emerald-800/70 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>{labels.importSrtBtn}</span>
+          </button>
+        </div>
+      </div>
     );
-  };
+  }
 
-  const overlayBoxClasses =
-    captionStyle === "cinema-bar"
-      ? "w-full bg-black/82 px-5 py-2.5"
-      : captionStyle === "outline"
-      ? "max-w-[90%] px-3 py-1 [text-shadow:0_2px_4px_rgba(0,0,0,0.95),0_0_2px_rgba(0,0,0,1)]"
-      : "max-w-[90%] rounded-lg bg-black/74 px-4 py-2 backdrop-blur-[2px]";
-
-  const showTranslated = captionMode === "translated" || captionMode === "bilingual";
-  const showOriginal = captionMode === "original" || captionMode === "bilingual";
+  const showOverlayNow =
+    showCaptionBar &&
+    (captionDisplayMode === "on_video" || captionDisplayMode === "both") &&
+    Boolean(activeSegment) &&
+    Boolean(activeDisplayedText);
 
   return (
-    <div className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-      {/* Stage / Dropzone */}
+    <div
+      tabIndex={0}
+      onKeyDown={onStageKeyDown}
+      className="bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden shadow-xs flex flex-col focus:outline-none focus:ring-2 focus:ring-teal-600/30 dark:focus:ring-emerald-500/30"
+    >
+      {/* Video Frame + GPU-isolated Caption Overlay */}
       <div
-        ref={stageRef}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={handleDrop}
-        className="relative flex aspect-video w-full items-center justify-center overflow-hidden bg-slate-950"
+        ref={playerStageRef}
+        style={playerStageStyle}
+        className={`relative isolate bg-black flex items-center justify-center group ${
+          isStageFullscreen ? "w-screen h-screen" : "w-full"
+        }`}
       >
-        {videoSrc ? (
-          <>
-            <video
-              ref={videoRef}
-              src={videoSrc}
-              playsInline
-              crossOrigin="anonymous"
-              onClick={onTogglePlay}
-              className="h-full w-full cursor-pointer object-contain"
-            />
+        <video
+          key={activeVideoSrc}
+          ref={videoRef}
+          src={activeVideoSrc}
+          crossOrigin={sourceMode === "url" ? "anonymous" : undefined}
+          preload="auto"
+          controls
+          playsInline
+          onLoadedMetadata={onLoadedMetadata}
+          onTimeUpdate={onTimeUpdate}
+          onPlay={onPlay}
+          onPause={onPause}
+          onVolumeChange={onVolumeChange}
+          onSeeking={onSeeking}
+          onSeeked={onSeeked}
+          onEnded={onEnded}
+          onError={onError}
+          className="w-full h-full object-contain transform-gpu"
+        />
 
-            {/* Caption overlay with generous clearance above bottom controls */}
-            {captionMode !== "hidden" && activeSegment && (
-              <div
-                className={`pointer-events-none absolute inset-x-0 z-10 flex justify-center px-3 ${
-                  captionPosition === "top" ? "top-5" : "bottom-14 sm:bottom-16"
-                }`}
+        {/* Fullscreen toggle */}
+        <button
+          type="button"
+          onClick={onToggleFullscreen}
+          title={isStageFullscreen ? labels.exitFullscreenBtn : labels.fullscreenBtn}
+          aria-label={isStageFullscreen ? labels.exitFullscreenBtn : labels.fullscreenBtn}
+          className="absolute top-3 end-3 z-20 inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-black/75 hover:bg-black/95 border border-white/15 rounded-lg opacity-85 group-hover:opacity-100 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          {isStageFullscreen ? (
+            <Minimize2 className="w-3.5 h-3.5" />
+          ) : (
+            <Maximize2 className="w-3.5 h-3.5" />
+          )}
+          <span className="hidden sm:inline">
+            {isStageFullscreen ? labels.exitFullscreenBtn : labels.fullscreenBtn}
+          </span>
+        </button>
+
+        {/* On-video caption overlay (clearance above native hover controls) */}
+        {showOverlayNow && activeSegment && (
+          <div
+            dir={captionDirection}
+            style={{ contain: "layout style" }}
+            className={`pointer-events-none transform-gpu absolute inset-x-3 sm:inset-x-6 z-10 flex justify-center ${
+              overlayPosition === "top"
+                ? "top-12"
+                : isStageFullscreen
+                ? "bottom-20"
+                : "bottom-14 sm:bottom-16"
+            }`}
+          >
+            <div
+              className={`relative max-w-[94%] sm:max-w-[84%] text-center overflow-hidden ${
+                captionStyle === "outline"
+                  ? "bg-transparent px-3 py-1"
+                  : captionStyle === "cinema"
+                  ? "bg-zinc-950/92 border border-emerald-400/30 rounded-xl px-6 py-2.5 shadow-md"
+                  : "bg-black/84 border border-white/10 rounded-lg px-4 py-2.5 shadow-md"
+              }`}
+            >
+              <p
+                ref={overlayWordsWrapRef}
+                className={`${
+                  isStageFullscreen
+                    ? "text-xl sm:text-3xl"
+                    : captionFontSize === "sm"
+                    ? "text-sm sm:text-base"
+                    : captionFontSize === "md"
+                    ? "text-base sm:text-lg"
+                    : "text-base sm:text-xl"
+                } font-bold leading-snug text-white whitespace-pre-line ${
+                  captionStyle === "outline"
+                    ? "[text-shadow:_0_2px_6px_rgba(0,0,0,0.95),_0_0_2px_rgba(0,0,0,1)]"
+                    : ""
+                } ${smartTracking.isBridgedHold ? "opacity-85" : "opacity-100"}`}
               >
-                <div className={`text-center ${overlayBoxClasses}`}>
-                  {showTranslated && activeSegment.translatedText && (
-                    <div
-                      dir={detectTextDirection(activeSegment.translatedText)}
-                      style={{ fontSize: `${Math.round(16 * captionSizeScale)}px` }}
-                      className="font-semibold leading-snug text-white"
-                    >
-                      {renderTranslatedCaptionText(activeSegment.translatedText)}
-                    </div>
-                  )}
-                  {showOriginal && activeSegment.originalText && (
-                    <div
-                      dir={detectTextDirection(activeSegment.originalText)}
-                      style={{ fontSize: `${Math.round(12.5 * captionSizeScale)}px` }}
-                      className={`${
-                        showTranslated && activeSegment.translatedText ? "mt-1" : ""
-                      } whitespace-pre-line font-normal text-slate-200/95`}
-                    >
-                      {activeSegment.originalText}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
+                {!isImportedSubtitles &&
+                wordFollow &&
+                !smartTracking.isBridgedHold &&
+                activeCaptionWords.length > 1 ? (
+                  activeCaptionWords.map((word, idx) => (
+                    <span key={`${activeSegment.id}-ov-${idx}`}>
+                      <span data-word-idx={idx}>{word}</span>
+                      {idx < activeCaptionWords.length - 1 ? " " : ""}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-white">{activeDisplayedText}</span>
+                )}
+              </p>
 
-            {/* Top subtle title bar inside stage */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/60 to-transparent px-3 py-2 text-xs text-white/90">
-              <span className="truncate font-medium">{videoTitle}</span>
-              {syncOffsetSec !== 0 && (
-                <span className="font-mono text-[11px] tabular-nums text-teal-300">
-                  {syncOffsetSec > 0 ? `+${syncOffsetSec.toFixed(1)}s` : `${syncOffsetSec.toFixed(1)}s`}
-                </span>
+              {canShowOriginalForSegment(activeSegment) && (
+                <p
+                  dir={sourceDirection}
+                  className={`mt-1 text-xs sm:text-sm text-zinc-300/90 leading-snug whitespace-pre-line ${
+                    captionStyle === "outline"
+                      ? "[text-shadow:_0_1px_4px_rgba(0,0,0,0.95)]"
+                      : ""
+                  }`}
+                >
+                  {activeSegment.originalText}
+                </p>
               )}
-            </div>
-          </>
-        ) : (
-          <div className="flex max-w-md flex-col items-center justify-center px-6 py-10 text-center">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl border border-slate-800 bg-slate-900 text-teal-400">
-              <Upload className="h-5 w-5" />
-            </div>
-            <h3 className="text-sm font-semibold text-white">
-              {isAr ? "أسقط ملف فيديو أو ملف ترجمة هنا" : "Drop a video or subtitle file here"}
-            </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              {isAr
-                ? "يدعم MP4 و WebM و MOV، ويمكنك استيراد ملفات SRT و VTT و ASS و SSA دون أي تعديل على النص."
-                : "Supports MP4, WebM, MOV, plus verbatim import of SRT, VTT, ASS, and SSA subtitle tracks."}
-            </p>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => videoInputRef.current?.click()}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-teal-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-teal-400"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{isAr ? "اختيار فيديو" : "Choose video"}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => subInputRef.current?.click()}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-100 transition hover:bg-slate-700"
-              >
-                <FileText className="h-3.5 w-3.5" />
-                <span>{isAr ? "استيراد ملف ترجمة" : "Import subtitles"}</span>
-              </button>
+
+              {captionStyle !== "outline" && (
+                <div className="absolute bottom-0 inset-x-0 h-0.5 bg-white/10 overflow-hidden">
+                  <div
+                    ref={overlayProgressBarRef}
+                    className="h-full w-full bg-emerald-400 will-change-transform"
+                    style={{
+                      transformOrigin: captionDirection === "rtl" ? "right center" : "left center",
+                    }}
+                  />
+                </div>
+              )}
             </div>
           </div>
         )}
-
-        <input
-          ref={videoInputRef}
-          type="file"
-          accept="video/*"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onSelectVideoFile(f);
-            e.target.value = "";
-          }}
-        />
-        <input
-          ref={subInputRef}
-          type="file"
-          accept=".srt,.vtt,.ass,.ssa,text/vtt,text/plain"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onSelectSubtitleFile(f);
-            e.target.value = "";
-          }}
-        />
       </div>
-
-      {/* Primary Transport Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/60">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            disabled={!videoSrc}
-            onClick={() => onSeek(Math.max(0, currentTimeSec - 5))}
-            aria-label={isAr ? "رجوع 5 ثوانٍ" : "Back 5 seconds"}
-            className="rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-200/70 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            disabled={!videoSrc}
-            onClick={onTogglePlay}
-            aria-label={isPlaying ? (isAr ? "إيقاف" : "Pause") : isAr ? "تشغيل" : "Play"}
-            className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-600 text-white transition hover:bg-teal-500 disabled:opacity-40 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
-          >
-            {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4 translate-x-0.5" />}
-          </button>
-          <button
-            type="button"
-            disabled={!videoSrc}
-            onClick={() => onSeek(Math.min(durationSec || currentTimeSec + 5, currentTimeSec + 5))}
-            aria-label={isAr ? "تقديم 5 ثوانٍ" : "Forward 5 seconds"}
-            className="rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-200/70 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            <RotateCw className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            disabled={!videoSrc}
-            onClick={onToggleMute}
-            aria-label={isMuted ? (isAr ? "إلغاء الكتم" : "Unmute") : isAr ? "كتم الصوت" : "Mute"}
-            className={`rounded-lg p-1.5 transition disabled:opacity-40 ${
-              isMuted
-                ? "text-amber-600 hover:bg-amber-100 dark:text-amber-400 dark:hover:bg-amber-950/50"
-                : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-          <span className="ms-1 font-mono text-xs tabular-nums text-slate-600 dark:text-slate-300">
-            {formatVideoClock(currentTimeSec)}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={!videoSrc || !activeSegment}
-            onClick={onToggleLoopActiveCue}
-            title={isAr ? "تكرار الجملة الحالية (L)" : "Loop current cue (L)"}
-            aria-label={isAr ? "تكرار الجملة الحالية" : "Loop current cue"}
-            className={`rounded-lg border p-1.5 transition disabled:opacity-40 ${
-              loopActiveCue
-                ? "border-teal-500 bg-teal-50 text-teal-700 dark:border-teal-500/70 dark:bg-teal-950/40 dark:text-teal-300"
-                : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <Repeat className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onCyclePlaybackRate}
-            className="rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-xs font-medium tabular-nums text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            {playbackRate}x
-          </button>
-          <button
-            type="button"
-            onClick={onToggleAppearance}
-            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-              showAppearance
-                ? "border-teal-500 bg-teal-50 text-teal-700 dark:border-teal-500/70 dark:bg-teal-950/40 dark:text-teal-300"
-                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>{isAr ? "المظهر والمزامنة" : "Appearance & sync"}</span>
-          </button>
-          <button
-            type="button"
-            disabled={!videoSrc}
-            onClick={onToggleFullscreen}
-            aria-label={isFullscreen ? (isAr ? "إنهاء ملء الشاشة" : "Exit fullscreen") : isAr ? "ملء الشاشة" : "Fullscreen"}
-            className="rounded-lg p-1.5 text-slate-600 transition hover:bg-slate-200/70 disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-          </button>
-        </div>
-      </div>
-
-      {/* Collapsible Appearance & Sync panel */}
-      {showAppearance && (
-        <div className="grid gap-3 border-t border-slate-200 bg-slate-50/40 p-3.5 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-800 dark:bg-slate-900/60">
-          <label className="space-y-1">
-            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              {isAr ? "وضع العرض" : "Display mode"}
-            </span>
-            <select
-              value={captionMode}
-              onChange={(e) => onCaptionModeChange(e.target.value as CaptionDisplayMode)}
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="translated">{isAr ? "الترجمة فقط" : "Translation only"}</option>
-              <option value="bilingual">{isAr ? "ثنائي اللغة" : "Bilingual"}</option>
-              <option value="original">{isAr ? "الأصلي فقط" : "Original only"}</option>
-              <option value="hidden">{isAr ? "إخفاء الترجمة" : "Hidden"}</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              {isAr ? "الموضع" : "Position"}
-            </span>
-            <select
-              value={captionPosition}
-              onChange={(e) => onCaptionPositionChange(e.target.value as CaptionPosition)}
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="bottom">{isAr ? "أسفل الفيديو" : "Bottom"}</option>
-              <option value="top">{isAr ? "أعلى الفيديو" : "Top"}</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              {isAr ? "النمط البصري" : "Style"}
-            </span>
-            <select
-              value={captionStyle}
-              onChange={(e) => onCaptionStyleChange(e.target.value as CaptionVisualStyle)}
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="dark-box">{isAr ? "خلفية شفافة" : "Dark box"}</option>
-              <option value="outline">{isAr ? "حدّ نصي واضح" : "Outlined text"}</option>
-              <option value="cinema-bar">{isAr ? "شريط سينمائي" : "Cinema bar"}</option>
-            </select>
-          </label>
-
-          <label className="space-y-1">
-            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              {isAr ? "حجم الخط" : "Font size"}
-            </span>
-            <div className="flex items-center gap-2">
-              <input
-                type="range"
-                min={0.75}
-                max={1.5}
-                step={0.05}
-                value={captionSizeScale}
-                onChange={(e) => onCaptionSizeChange(Number(e.target.value))}
-                className="studio-slider flex-1 accent-teal-600"
-              />
-              <span className="w-10 text-end font-mono text-[11px] tabular-nums text-slate-600 dark:text-slate-300">
-                {Math.round(captionSizeScale * 100)}%
-              </span>
-            </div>
-          </label>
-
-          <div className="space-y-1">
-            <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-              {isAr ? "إزاحة المزامنة" : "Sync offset"}
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => onSyncOffsetChange(Number((syncOffsetSec - 0.5).toFixed(2)))}
-                className="rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] tabular-nums text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                -0.5s
-              </button>
-              <button
-                type="button"
-                onClick={() => onSyncOffsetChange(0)}
-                className="min-w-[54px] rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] tabular-nums text-teal-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-teal-300 dark:hover:bg-slate-800"
-              >
-                {syncOffsetSec > 0 ? `+${syncOffsetSec.toFixed(1)}s` : `${syncOffsetSec.toFixed(1)}s`}
-              </button>
-              <button
-                type="button"
-                onClick={() => onSyncOffsetChange(Number((syncOffsetSec + 0.5).toFixed(2)))}
-                className="rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] tabular-nums text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                +0.5s
-              </button>
-            </div>
-          </div>
-
-          <label className="flex items-center gap-2 self-end pb-1 text-xs text-slate-700 dark:text-slate-300">
-            <input
-              type="checkbox"
-              checked={wordFollow}
-              onChange={(e) => onWordFollowChange(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-slate-300 accent-teal-600"
-            />
-            <span>{isAr ? "تتبّع الكلمات أثناء التشغيل" : "Highlight words while playing"}</span>
-          </label>
-        </div>
-      )}
 
       {/* Speech Timeline Bar */}
       <SpeechTimelineBar
-        uiLang={uiLang}
-        durationSec={durationSec}
+        videoDurationSec={videoDurationSec}
         currentTimeSec={currentTimeSec}
         syncOffsetSec={syncOffsetSec}
         segments={segments}
-        diagnostics={diagnostics}
-        activeSegmentId={activeSegment?.id ?? null}
-        isRepairing={isRepairing}
-        canRepair={canRepair}
-        onSeek={onSeek}
-        onRepair={onRepairTimeline}
+        activeSegment={activeSegment}
+        timelineDiagnostics={timelineDiagnostics}
+        timelineHoverTip={timelineHoverTip}
+        isImportedSubtitles={isImportedSubtitles}
+        isRepairingTimeline={isRepairingTimeline}
+        isAnalyzingAccurate={isAnalyzingAccurate}
+        hasActiveVideo={Boolean(activeVideoSrc)}
+        hasCorsIssue={hasCorsIssue}
+        labels={{
+          timelineLabel: labels.timelineLabel,
+          gapTooltipPrefix: labels.gapTooltipPrefix,
+          repairTimelineHint: labels.repairTimelineHint,
+          repairTimelineBtn: labels.repairTimelineBtn,
+          repairingBtn: labels.repairingBtn,
+        }}
+        timelineTrackRef={timelineTrackRef}
+        timelineNeedleRef={timelineNeedleRef}
+        timelineClockRef={timelineClockRef}
+        formatSegmentCaption={formatSegmentCaption}
+        onPointerDown={onTimelinePointerDown}
+        onPointerMove={onTimelinePointerMove}
+        onPointerUp={onTimelinePointerUp}
+        onPointerCancel={onTimelinePointerCancel}
+        onPointerLeave={onTimelinePointerLeave}
+        onKeyDown={onTimelineKeyDown}
+        onRepairAll={onRepairAll}
       />
 
-      {/* Active Cue Monitor below timeline */}
-      <div className="border-t border-slate-200 bg-slate-50/40 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/40">
-        {activeSegment ? (
-          <div className="space-y-0.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-              <span>{isAr ? "الجملة الحالية" : "Active cue"}</span>
-              <span className="font-mono tabular-nums">
-                {formatVideoClock(activeSegment.startSec, true)} → {formatVideoClock(activeSegment.endSec, true)}
-              </span>
-            </div>
+      {/* Primary Transport & Caption Bar (Always tidy & single-level) */}
+      <div className="bg-zinc-950 border-t border-zinc-800/90 flex flex-col">
+        {showCaptionBar && (
+          <div className="h-0.5 w-full bg-zinc-900 overflow-hidden">
             <div
-              dir={detectTextDirection(activeSegment.translatedText || activeSegment.originalText)}
-              className="whitespace-pre-line text-sm font-medium text-slate-900 dark:text-slate-100"
-            >
-              {activeSegment.translatedText || activeSegment.originalText}
-            </div>
-          </div>
-        ) : upcomingSegment ? (
-          <div className="flex items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
-            <span className="truncate">
-              {isAr ? "التالي:" : "Up next:"}{" "}
-              <span dir="auto" className="text-slate-700 dark:text-slate-300">
-                {(upcomingSegment.translatedText || upcomingSegment.originalText).split("\n")[0]}
-              </span>
-            </span>
-            <span className="shrink-0 font-mono tabular-nums">
-              {formatVideoClock(upcomingSegment.startSec)}
-            </span>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span>
-              {isAr
-                ? "شغّل الفيديو أو استورد ملف ترجمة لمتابعة النصوص هنا."
-                : "Play the video or import a subtitle file to monitor live cues here."}
-            </span>
-            {videoSrc && (
-              <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
-                Space · ←/→ · M · L · F
-              </span>
-            )}
+              ref={belowProgressBarRef}
+              className="h-full w-full bg-emerald-500 will-change-transform"
+              style={{
+                transformOrigin: captionDirection === "rtl" ? "right center" : "left center",
+              }}
+            />
           </div>
         )}
+
+        <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+          {/* Track Label + Active Cue Timing */}
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400 min-w-0">
+              <Captions className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate max-w-[160px]">
+                {isImportedSubtitles
+                  ? importedSubtitleFileName || labels.importSrtBtn
+                  : targetCaptionLabel}
+              </span>
+            </span>
+            {activeSegment && (
+              <>
+                <span aria-hidden="true" className="text-zinc-600">·</span>
+                <span className="font-mono tabular-nums text-zinc-400 whitespace-nowrap shrink-0">
+                  {formatVideoClock(activeSegment.startSec)} – {formatVideoClock(activeSegment.endSec)}
+                </span>
+              </>
+            )}
+          </div>
+
+          {/* Organized Primary Playback Controls */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {hasSegments && (
+              <div className="inline-flex items-center bg-zinc-900 border border-zinc-800 rounded-md overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => onStepSentence(-1)}
+                  title={labels.prevBtn}
+                  aria-label={labels.prevBtn}
+                  className="px-1.5 py-1 hover:bg-zinc-800 text-zinc-300 transition-colors cursor-pointer"
+                >
+                  {uiLang === "ar" ? (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStepSentence(0)}
+                  disabled={!activeSegment}
+                  title={labels.replayBtn}
+                  aria-label={labels.replayBtn}
+                  className="px-1.5 py-1 hover:bg-zinc-800 disabled:opacity-40 text-zinc-300 border-x border-zinc-800 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStepSentence(1)}
+                  title={labels.nextBtn}
+                  aria-label={labels.nextBtn}
+                  className="px-1.5 py-1 hover:bg-zinc-800 text-zinc-300 transition-colors cursor-pointer"
+                >
+                  {uiLang === "ar" ? (
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+            )}
+
+            {hasSegments && (
+              <button
+                type="button"
+                onClick={onToggleLoopSentence}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  loopSentence
+                    ? "bg-emerald-950/75 text-emerald-300 border-emerald-800"
+                    : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200"
+                }`}
+              >
+                <Repeat className="w-3 h-3" />
+                <span>{labels.loopSentenceBtn}</span>
+              </button>
+            )}
+
+            <div className="inline-flex items-center bg-zinc-900 border border-zinc-800 rounded-md overflow-hidden">
+              {([0.75, 1, 1.25, 1.5] as const).map((rate) => (
+                <button
+                  key={rate}
+                  type="button"
+                  onClick={() => onChangePlaybackRate(rate)}
+                  className={`px-1.5 py-1 text-[10px] font-mono tabular-nums font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    playbackRate === rate
+                      ? "bg-zinc-800 text-emerald-300"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {rate}x
+                </button>
+              ))}
+            </div>
+
+            {!isImportedSubtitles && (
+              <button
+                type="button"
+                onClick={onToggleShowOriginal}
+                aria-pressed={showOriginalText}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  showOriginalText
+                    ? "bg-emerald-950/75 text-emerald-300 border-emerald-800"
+                    : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200"
+                }`}
+              >
+                <Languages className="w-3 h-3" />
+                <span>{labels.showOriginalLabel}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleShowCaptionBar}
+              title={showCaptionBar ? labels.toggleBarHide : labels.toggleBarShow}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            >
+              {showCaptionBar ? (
+                <EyeOff className="w-3 h-3" />
+              ) : (
+                <Eye className="w-3 h-3" />
+              )}
+              <span className="hidden sm:inline">
+                {showCaptionBar ? labels.toggleBarHide : labels.toggleBarShow}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAppearanceOpen((prev) => !prev)}
+              aria-expanded={appearanceOpen}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                appearanceOpen
+                  ? "bg-zinc-800 text-emerald-300 border-zinc-700"
+                  : "bg-zinc-900 text-zinc-300 border-zinc-800 hover:text-white"
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>{labels.appearanceSettingsBtn}</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform duration-150 ${
+                  appearanceOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Appearance & Sync Settings Panel */}
+        {appearanceOpen && (
+          <div className="px-4 py-3 bg-zinc-900/70 border-t border-zinc-800/90 flex flex-wrap items-center gap-x-5 gap-y-2.5 text-[11px] text-zinc-300">
+            {/* Display Mode */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-zinc-400 whitespace-nowrap shrink-0">
+                {labels.displayModeLabel}:
+              </span>
+              <div className="inline-flex items-center bg-zinc-950 border border-zinc-800 rounded-md overflow-hidden">
+                {(
+                  [
+                    { id: "on_video", label: labels.displayOnVideo },
+                    { id: "below_video", label: labels.displayBelow },
+                    { id: "both", label: labels.displayBoth },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangeCaptionDisplayMode(opt.id)}
+                    className={`px-2 py-1 text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      captionDisplayMode === opt.id
+                        ? "bg-emerald-950/80 text-emerald-300"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Position + Style when overlay active */}
+            {(captionDisplayMode === "on_video" || captionDisplayMode === "both") && (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-zinc-400 whitespace-nowrap shrink-0">
+                    {labels.captionPositionLabel}:
+                  </span>
+                  <div className="inline-flex items-center bg-zinc-950 border border-zinc-800 rounded-md overflow-hidden">
+                    {(
+                      [
+                        { id: "bottom", label: labels.posBottom },
+                        { id: "top", label: labels.posTop },
+                      ] as const
+                    ).map((pos) => (
+                      <button
+                        key={pos.id}
+                        type="button"
+                        onClick={() => onChangeOverlayPosition(pos.id)}
+                        className={`px-2 py-1 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          overlayPosition === pos.id
+                            ? "bg-zinc-800 text-emerald-300"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {pos.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-zinc-400 whitespace-nowrap shrink-0">
+                    {labels.captionStyleLabel}:
+                  </span>
+                  <div className="inline-flex items-center bg-zinc-950 border border-zinc-800 rounded-md overflow-hidden">
+                    {(
+                      [
+                        { id: "box", label: labels.styleBox },
+                        { id: "cinema", label: labels.styleCinema },
+                        { id: "outline", label: labels.styleOutline },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => onChangeCaptionStyle(st.id)}
+                        className={`px-2 py-1 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          captionStyle === st.id
+                            ? "bg-zinc-800 text-emerald-300"
+                            : "text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Text Size */}
+            <div className="flex items-center gap-1.5">
+              <span className="text-zinc-400 whitespace-nowrap shrink-0">
+                {labels.captionSizeLabel}:
+              </span>
+              <div className="inline-flex items-center bg-zinc-950 border border-zinc-800 rounded-md overflow-hidden">
+                {(["sm", "md", "lg"] as const).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() => onChangeCaptionFontSize(sz)}
+                    className={`px-2 py-1 text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      captionFontSize === sz
+                        ? "bg-zinc-800 text-emerald-300"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {sz === "sm"
+                      ? labels.sizeSmall
+                      : sz === "md"
+                      ? labels.sizeMedium
+                      : labels.sizeLarge}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Word Follow */}
+            {!isImportedSubtitles && (
+              <button
+                type="button"
+                onClick={onToggleWordFollow}
+                aria-pressed={wordFollow}
+                className={`px-2.5 py-1 rounded-md border text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  wordFollow
+                    ? "bg-emerald-950/75 text-emerald-300 border-emerald-800"
+                    : "bg-zinc-950 text-zinc-400 border-zinc-800 hover:text-zinc-200"
+                }`}
+              >
+                {labels.wordFollowLabel}
+              </button>
+            )}
+
+            {/* Sync Offset Micro-Nudge */}
+            <div className="inline-flex items-center gap-1 bg-zinc-950 border border-zinc-800 rounded-md px-2 py-0.5">
+              <span className="text-[10px] text-zinc-400 whitespace-nowrap">
+                {labels.syncLabel}
+              </span>
+              <button
+                type="button"
+                onClick={() => onNudgeSyncOffset(-0.5)}
+                className="px-1.5 py-0.5 hover:text-white cursor-pointer"
+                aria-label="Sync -0.5s"
+              >
+                -
+              </button>
+              <button
+                type="button"
+                onClick={() => onNudgeSyncOffset(null)}
+                className="font-mono tabular-nums text-[10px] text-zinc-200 min-w-[38px] text-center cursor-pointer"
+              >
+                {syncOffsetSec > 0
+                  ? `+${syncOffsetSec.toFixed(1)}s`
+                  : `${syncOffsetSec.toFixed(1)}s`}
+              </button>
+              <button
+                type="button"
+                onClick={() => onNudgeSyncOffset(0.5)}
+                className="px-1.5 py-0.5 hover:text-white cursor-pointer"
+                aria-label="Sync +0.5s"
+              >
+                +
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Cue / Next-Cue Below-Video Monitor */}
+        {showCaptionBar &&
+          (captionDisplayMode === "on_video" ? (
+            <div
+              dir={captionDirection}
+              className="px-4 py-2.5 border-t border-zinc-900 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400"
+            >
+              {!activeSegment ? (
+                <span>
+                  {isImportedSubtitles
+                    ? labels.importedStatus
+                    : isArabicTarget
+                    ? liveStatus === "listening"
+                      ? labels.captionSilent
+                      : labels.captionWaiting
+                    : `${targetCaptionLabel} · …`}
+                </span>
+              ) : smartTracking.nextSegment ? (
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <span className="font-semibold text-emerald-400 shrink-0">
+                    {isImportedSubtitles || isArabicTarget ? labels.nextCueLabel : "→"}
+                  </span>
+                  <span className="truncate text-zinc-300">
+                    {formatSegmentCaption(smartTracking.nextSegment).replace(/\s*\n+\s*/g, " ")}
+                  </span>
+                </div>
+              ) : (
+                <span className="text-zinc-400 truncate">
+                  {activeDisplayedText.replace(/\s*\n+\s*/g, " ")}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div
+              dir={captionDirection}
+              className="px-5 py-4 min-h-[112px] border-t border-zinc-900 flex flex-col justify-center gap-2"
+            >
+              {activeSegment && activeDisplayedText ? (
+                <>
+                  <p
+                    ref={belowWordsWrapRef}
+                    className={`${captionFontSizeClass} font-bold leading-relaxed text-white whitespace-pre-line transition-opacity ${
+                      smartTracking.isBridgedHold ? "opacity-85" : "opacity-100"
+                    }`}
+                  >
+                    {!isImportedSubtitles &&
+                    wordFollow &&
+                    !smartTracking.isBridgedHold &&
+                    activeCaptionWords.length > 1 ? (
+                      activeCaptionWords.map((word, idx) => (
+                        <span key={`${activeSegment.id}-w-${idx}`}>
+                          <span data-word-idx={idx}>{word}</span>
+                          {idx < activeCaptionWords.length - 1 ? " " : ""}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-white">{activeDisplayedText}</span>
+                    )}
+                  </p>
+
+                  {canShowOriginalForSegment(activeSegment) && (
+                    <p
+                      dir={sourceDirection}
+                      className="text-xs sm:text-sm text-zinc-400 leading-relaxed whitespace-pre-line"
+                    >
+                      {activeSegment.originalText}
+                    </p>
+                  )}
+
+                  {smartTracking.nextSegment && (
+                    <div className="pt-1.5 mt-0.5 border-t border-zinc-900 flex items-baseline gap-2 text-xs text-zinc-500">
+                      <span className="font-semibold text-zinc-400 shrink-0">
+                        {isImportedSubtitles || isArabicTarget ? labels.nextCueLabel : "→"}
+                      </span>
+                      <span className="truncate">
+                        {formatSegmentCaption(smartTracking.nextSegment).replace(/\s*\n+\s*/g, " ")}
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <p className="text-sm text-zinc-400">
+                    {isImportedSubtitles
+                      ? labels.importedStatus
+                      : isArabicTarget
+                      ? liveStatus === "listening"
+                        ? labels.captionSilent
+                        : labels.captionWaiting
+                      : `${targetCaptionLabel} · …`}
+                  </p>
+                  {smartTracking.nextSegment && (
+                    <p className="text-xs text-zinc-500">
+                      <span className="font-semibold text-zinc-400">
+                        {isImportedSubtitles || isArabicTarget ? labels.nextCueLabel : "→"}{" "}
+                      </span>
+                      {formatSegmentCaption(smartTracking.nextSegment).replace(/\s*\n+\s*/g, " ")}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+
+        {/* Keyboard shortcuts bar */}
+        <div className="px-4 py-1.5 bg-zinc-950 border-t border-zinc-900 text-[10px] text-zinc-500 hidden sm:block">
+          {labels.shortcutsHint}
+        </div>
       </div>
     </div>
   );
-};
+}
