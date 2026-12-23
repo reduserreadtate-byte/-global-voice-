@@ -253,6 +253,7 @@ async function startServer() {
           chunkOffsetSec,
           chunkDurationSec,
           previousContext,
+          glossary: readOptionalString(body.glossary, 1500),
           signal: controller.signal,
         });
         res.json(result);
@@ -280,6 +281,7 @@ async function startServer() {
         batchEndSec,
         wavDurationSec,
         previousContext,
+        glossary: readOptionalString(body.glossary, 1500),
         signal: controller.signal,
       });
       res.json(result);

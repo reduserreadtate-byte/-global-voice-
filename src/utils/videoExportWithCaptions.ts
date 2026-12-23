@@ -1,3 +1,5 @@
+import { demuxMp4Video, type Mp4VideoTrack } from "./mp4Demux";
+import { decodeMp4Frames } from "./mp4Decode";
 import {
   ArrayBufferTarget as Mp4ArrayBufferTarget,
   Muxer as Mp4Muxer,
@@ -1209,7 +1211,8 @@ function seekToTime(
 
 async function exportWithWebCodecs(
   options: ExportVideoWithCaptionsOptions,
-  preferWebmOnly = false
+  preferWebmOnly = false,
+  directDecode = false
 ): Promise<ExportVideoWithCaptionsResult | null> {
   const video = document.createElement("video") as VideoWithFrameCallback;
   if (!video.requestVideoFrameCallback) {
@@ -1271,7 +1274,23 @@ async function exportWithWebCodecs(
       return null;
     }
 
-    const { fps, phaseSec } = await detectFrameRate(video, options.signal);
+    // Fast path: decode the MP4/MOV directly instead of playing it
+    let track: Mp4VideoTrack | null = null;
+    if (directDecode) {
+      if (mediaResolved.blob && typeof VideoDecoder !== "undefined") {
+        track = await demuxMp4Video(mediaResolved.blob);
+      }
+      const supported =
+        track && (await VideoDecoder.isConfigSupported(track.config).catch(() => null));
+      if (!track || !supported?.supported) return null;
+    }
+
+    const { fps, phaseSec } = track
+      ? {
+          fps: Math.min(120, Math.max(1, Math.round((track.samples.length / track.durationSec) * 1000) / 1000)),
+          phaseSec: 0,
+        }
+      : await detectFrameRate(video, options.signal);
     const bitrate = Math.round(
       computeHighFidelityVideoBitrate(
         width,
@@ -1445,6 +1464,54 @@ async function exportWithWebCodecs(
       encodeCurrentFrame();
     };
 
+    if (track) {
+      const rotation = track.rotation;
+      let nextKeyUs = 0;
+      await decodeMp4Frames(
+        mediaResolved.blob!,
+        track,
+        async (decoded) => {
+          if (encoderFatalError) throw encoderFatalError;
+          if (decoded.timestamp < 0) return; // trimmed by the edit list
+          const timeSec = decoded.timestamp / 1e6;
+
+          ctx.save();
+          ctx.translate(width / 2, height / 2);
+          ctx.rotate((rotation * Math.PI) / 180);
+          const sideways = rotation === 90 || rotation === 270;
+          const w = sideways ? height : width;
+          const h = sideways ? width : height;
+          ctx.drawImage(decoded, -w / 2, -h / 2, w, h);
+          ctx.restore();
+          captionRenderer.drawAtTime(ctx, timeSec);
+
+          lastTimestampUs = decoded.timestamp;
+          const frame = new VideoFrame(canvas, {
+            timestamp: decoded.timestamp,
+            duration: decoded.duration ?? frameDurationUs,
+          });
+          const keyFrame = decoded.timestamp >= nextKeyUs;
+          if (keyFrame) nextKeyUs = decoded.timestamp + 2_000_000;
+          try {
+            encoder.encode(frame, { keyFrame });
+          } finally {
+            frame.close();
+          }
+          index += 1;
+          if (index % 10 === 0) {
+            options.onProgress?.({
+              percent: Math.min(99, Math.max(1, Math.round((index / track!.samples.length) * 100))),
+              currentSec: timeSec,
+              durationSec,
+            });
+          }
+          while (encoder.encodeQueueSize > 8 && !encoderFatalError) {
+            await new Promise((r) => setTimeout(r, 4));
+          }
+        },
+        options.signal
+      );
+    } else {
     let rate = 0.5;
     let goodFrames = 0;
     await seekAndEncode();
@@ -1494,6 +1561,7 @@ async function exportWithWebCodecs(
         rate = Math.max(0.25, rate / 2);
         goodFrames = 0;
       }
+    }
     }
     video.pause();
 
@@ -1845,6 +1913,14 @@ export async function exportVideoWithBurnedCaptions(
 ): Promise<ExportVideoWithCaptionsResult> {
   if (options.signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
+  }
+
+  try {
+    const fastResult = await exportWithWebCodecs(options, false, true);
+    if (fastResult) return fastResult;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    console.warn("Fast export unavailable, using playback capture:", err);
   }
 
   try {

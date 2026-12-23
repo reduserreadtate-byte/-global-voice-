@@ -1119,6 +1119,55 @@ function normalizeSegmentCompareText(text: string): string {
     .trim();
 }
 
+/** True when two lines say (almost) the same thing: at least 85% shared words. */
+function isRepeatedText(a: string, b: string, overlapping: boolean): boolean {
+  if (!a || !b) return false;
+  const wa = a.split(" ");
+  const wb = b.split(" ");
+  const shortest = Math.min(wa.length, wb.length);
+  // Short replies ("no, no") are often really said twice
+  if (a === b) return overlapping || shortest >= 3;
+  if (shortest < 4) return false;
+  const pool = [...wb];
+  let shared = 0;
+  for (const word of wa) {
+    const at = pool.indexOf(word);
+    if (at >= 0) {
+      pool.splice(at, 1);
+      shared += 1;
+    }
+  }
+  return (2 * shared) / (wa.length + wb.length) >= 0.85;
+}
+
+/** Removes newly added lines that repeat a close neighbour. Edits `list` in place. */
+function dropRepeatedSegments(
+  list: VideoTranslatedSegment[],
+  added: Set<VideoTranslatedSegment>
+): void {
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i];
+    if (!added.has(cur)) continue;
+    for (let j = i - 1; j >= Math.max(0, i - 3); j--) {
+      const prev = list[j];
+      if (cur.startSec - prev.endSec > 2) continue;
+      const overlapping = Math.min(prev.endSec, cur.endSec) - cur.startSec > 0.25;
+      if (
+        isRepeatedText(
+          normalizeSegmentCompareText(prev.originalText),
+          normalizeSegmentCompareText(cur.originalText),
+          overlapping
+        )
+      ) {
+        prev.endSec = Math.max(prev.endSec, cur.endSec);
+        list.splice(i, 1);
+        i -= 1;
+        break;
+      }
+    }
+  }
+}
+
 export function mergeTranslatedSegments(
   existing: VideoTranslatedSegment[],
   incoming: Array<{
@@ -1198,6 +1247,8 @@ export function mergeTranslatedSegments(
   const sorted = [...filteredExisting, ...additions].sort(
     (a, b) => a.startSec - b.startSec || a.endSec - b.endSec
   );
+
+  dropRepeatedSegments(sorted, new Set(additions));
 
   // Prevent adjacent segment timestamp overlaps so timeline blocks & cues stay crisp
   for (let i = 0; i < sorted.length - 1; i++) {

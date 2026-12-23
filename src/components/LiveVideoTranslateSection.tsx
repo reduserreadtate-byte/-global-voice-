@@ -33,6 +33,7 @@ import {
   analyzeHighAccuracyVideoClient,
   retranslateVideoSegmentsClient,
   translateLiveVideoAudioClient,
+  GLOSSARY_STORAGE_KEY,
   type VideoTranslatedSegment,
 } from "../services/geminiService";
 import {
@@ -111,6 +112,13 @@ export function LiveVideoTranslateSection({
 
   const [sourceMode, setSourceMode] = useState<VideoSourceMode>("local");
   const [translationMode, setTranslationMode] = useState<TranslationMode>("high_accuracy");
+  const [glossary, setGlossary] = useState(() => {
+    try {
+      return localStorage.getItem(GLOSSARY_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [selectedLangId, setSelectedLangId] = useState<string>(() => {
     const match = COMPREHENSIVE_TRANSLATION_LANGUAGES.find(
       (l) => l.studioLangId === defaultTargetLanguage || l.id === defaultTargetLanguage
@@ -2196,7 +2204,25 @@ export function LiveVideoTranslateSection({
   };
 
   const handleDeleteSegment = (segId: string) => {
-    setSegments((prev) => prev.filter((s) => s.id !== segId));
+    // Auto-align: a neighbouring line takes over the deleted line's time slot.
+    // Real pauses (over 1.5s) are left alone so text never drifts from speech.
+    setSegments((prev) => {
+      const at = prev.findIndex((s) => s.id === segId);
+      if (at < 0) return prev;
+      const removed = prev[at];
+      const list = prev.filter((s) => s.id !== segId);
+      const before = list[at - 1];
+      const after = list[at];
+      if (before && removed.startSec - before.endSec <= 1.5) {
+        const limit = after ? after.startSec - 0.02 : removed.endSec;
+        const endSec = Math.max(before.endSec, Math.min(removed.endSec, limit));
+        list[at - 1] = { ...before, endSec: Number(endSec.toFixed(3)) };
+      } else if (after && after.startSec - removed.endSec <= 1.5) {
+        const startSec = Math.min(after.startSec, removed.startSec);
+        list[at] = { ...after, startSec: Number(startSec.toFixed(3)) };
+      }
+      return list;
+    });
     const langMap = translationCacheRef.current.get(activeTargetInfo.key);
     if (langMap) {
       langMap.delete(segId);
@@ -2930,6 +2956,28 @@ export function LiveVideoTranslateSection({
           </span>
         </div>
       </div>
+
+      <label className="block mb-4">
+        <span className="block mb-1 text-xs font-semibold text-slate-600 dark:text-zinc-400">
+          قاموس الأسماء والمصطلحات (اختياري) · Glossary
+        </span>
+        <textarea
+          dir="auto"
+          rows={2}
+          maxLength={1500}
+          value={glossary}
+          onChange={(e) => {
+            setGlossary(e.target.value);
+            try {
+              localStorage.setItem(GLOSSARY_STORAGE_KEY, e.target.value);
+            } catch {
+              // Storage unavailable: the glossary is simply not remembered
+            }
+          }}
+          placeholder="Ahmed Al-Rashid = أحمد الراشد، Kubernetes، موضوع الفيديو ولهجة المتحدث..."
+          className="w-full rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 text-sm text-slate-800 dark:text-zinc-200"
+        />
+      </label>
 
       {/* Organized 1-Elevation Studio Control Bar */}
       <div className="bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl mb-6 overflow-hidden">

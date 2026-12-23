@@ -146,6 +146,7 @@ export declare function translateLiveVideoAudioServer(params: {
   batchEndSec?: number;
   wavDurationSec?: number;
   previousContext?: string;
+  glossary?: string;
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;
@@ -159,6 +160,7 @@ export declare function analyzeHighAccuracyVideoServer(params: {
   chunkOffsetSec?: number;
   chunkDurationSec?: number;
   previousContext?: string;
+  glossary?: string;
   signal?: AbortSignal;
 }): Promise<{
   detectedSourceLanguage: string;

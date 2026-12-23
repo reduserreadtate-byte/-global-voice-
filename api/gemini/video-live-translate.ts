@@ -81,6 +81,7 @@ export default async function handler(
         chunkOffsetSec,
         chunkDurationSec,
         previousContext,
+        glossary: readOptionalString(body.glossary, 1500),
         signal: controller.signal,
       });
       sendJson(res, 200, result);
@@ -108,6 +109,7 @@ export default async function handler(
       batchEndSec,
       wavDurationSec,
       previousContext,
+      glossary: readOptionalString(body.glossary, 1500),
       signal: controller.signal,
     });
     sendJson(res, 200, result);

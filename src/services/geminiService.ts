@@ -404,6 +404,16 @@ export interface VideoTranslatedSegment {
   translatedText: string;
 }
 
+export const GLOSSARY_STORAGE_KEY = "video-translate-glossary";
+
+function readGlossary(): string | undefined {
+  try {
+    return localStorage.getItem(GLOSSARY_STORAGE_KEY)?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function translateLiveVideoAudioClient(params: {
   audioBase64: string;
   mimeType: string;
@@ -433,6 +443,7 @@ export async function translateLiveVideoAudioClient(params: {
       batchEndSec: params.batchEndSec,
       wavDurationSec: params.wavDurationSec,
       previousContext: params.previousContext,
+      glossary: readGlossary(),
     },
     params.signal
   );
@@ -465,6 +476,7 @@ export async function analyzeHighAccuracyVideoClient(params: {
       chunkOffsetSec: params.chunkOffsetSec ?? 0,
       chunkDurationSec: params.chunkDurationSec ?? 0,
       previousContext: params.previousContext,
+      glossary: readGlossary(),
     },
     params.signal
   );
