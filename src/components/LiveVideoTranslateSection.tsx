@@ -2902,7 +2902,7 @@ export function LiveVideoTranslateSection({
   return (
     <section
       id="video-live-translate"
-      className="max-w-[1200px] mx-auto px-6 py-10 border-t border-slate-200 dark:border-zinc-800"
+      className="max-w-[1200px] mx-auto px-4 sm:px-6 pt-8 pb-14"
     >
       {/* Section Header & Translation Mode Switcher */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 mb-6">
