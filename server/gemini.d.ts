@@ -1,7 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { EmotionId, LanguageId, PaceId } from "../src/data/studioPresets";
 
-export type GeminiErrorCode = "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR";
+export type GeminiErrorCode =
+  | "MISSING_API_KEY"
+  | "QUOTA_EXCEEDED"
+  | "MODEL_OVERLOADED"
+  | "API_ERROR";
 
 export declare class GeminiServerError extends Error {
   status: number;

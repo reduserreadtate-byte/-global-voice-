@@ -3,6 +3,7 @@ import type { EmotionId, LanguageId, PaceId } from "../data/studioPresets";
 export type GeminiErrorCode =
   | "MISSING_API_KEY"
   | "QUOTA_EXCEEDED"
+  | "MODEL_OVERLOADED"
   | "INVALID_RESPONSE"
   | "NETWORK_ERROR"
   | "API_ERROR";
@@ -154,16 +155,37 @@ async function postJson<TResponse>(
       }
     }
 
+    const effectiveParsedStatus =
+      parsed && typeof parsed.upstreamStatus === "number"
+        ? parsed.upstreamStatus
+        : response.status;
     const isTransientGateway =
-      response.status === 502 || response.status === 503 || response.status === 504;
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504 ||
+      effectiveParsedStatus === 502 ||
+      effectiveParsedStatus === 503 ||
+      effectiveParsedStatus === 504;
+    const isOverloadedError =
+      parsed?.code === "MODEL_OVERLOADED" ||
+      /high demand|overloaded|spikes? in demand|temporarily unavailable|SERVICE_UNAVAILABLE|UNAVAILABLE/i.test(
+        parsed?.error || ""
+      );
     const isInvalidOkBody = response.ok && (!parsed || typeof parsed !== "object");
 
     if (
       attempt < maxAttempts - 1 &&
       !signal?.aborted &&
-      (isTransientGateway || isInvalidOkBody || looksLikeHtml)
+      (isTransientGateway || isOverloadedError || isInvalidOkBody || looksLikeHtml)
     ) {
-      await sleepWithAbort(attempt === 0 ? 850 : 1500, signal);
+      const baseWait = isOverloadedError
+        ? attempt === 0
+          ? 1000
+          : 2200
+        : attempt === 0
+        ? 850
+        : 1500;
+      await sleepWithAbort(baseWait + Math.floor(Math.random() * 400), signal);
       if (looksLikeHtml) {
         await wakeHealthEndpoint(signal);
       }
@@ -171,17 +193,18 @@ async function postJson<TResponse>(
     }
 
     if (parsed && typeof parsed === "object") {
-      const effectiveStatus =
-        typeof parsed.upstreamStatus === "number"
-          ? parsed.upstreamStatus
-          : response.status;
+      const effectiveStatus = effectiveParsedStatus;
       if (!response.ok) {
         throw new GeminiClientError({
           message: parsed.error || `Request failed (${effectiveStatus}).`,
           status: effectiveStatus,
           code:
             parsed.code ||
-            (effectiveStatus === 429 ? "QUOTA_EXCEEDED" : "API_ERROR"),
+            (effectiveStatus === 429
+              ? "QUOTA_EXCEEDED"
+              : isOverloadedError || effectiveStatus === 503
+              ? "MODEL_OVERLOADED"
+              : "API_ERROR"),
           retryAfter: parsed.retryAfter,
         });
       }

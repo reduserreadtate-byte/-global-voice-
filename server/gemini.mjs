@@ -4,7 +4,7 @@ export const MAX_TOTAL_TRANSLATE_CHARS = 25000;
 export const MAX_TTS_CHUNK_CHARS = 4000;
 
 export class GeminiServerError extends Error {
-  /** @param {{ message: string; status: number; code: "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "API_ERROR"; retryAfter?: string }} params */
+  /** @param {{ message: string; status: number; code: "MISSING_API_KEY" | "QUOTA_EXCEEDED" | "MODEL_OVERLOADED" | "API_ERROR"; retryAfter?: string }} params */
   constructor(params) {
     super(params.message);
     this.name = "GeminiServerError";
@@ -179,6 +179,31 @@ function markModelQuotaCooldown(modelName, isDailyQuota, retryAfterSeconds) {
   modelQuotaCooldownUntil.set(modelName, Date.now() + durationMs);
 }
 
+function markModelTemporaryCooldown(modelName, durationMs = 45 * 1000) {
+  const currentUntil = modelQuotaCooldownUntil.get(modelName) ?? 0;
+  const nextUntil = Date.now() + Math.max(10_000, durationMs);
+  if (nextUntil > currentUntil) {
+    modelQuotaCooldownUntil.set(modelName, nextUntil);
+  }
+}
+
+async function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 let cachedKey = "";
 let cachedAi = null;
 let cachedTtsAi = null;
@@ -349,6 +374,18 @@ function extractErrorDetails(err) {
   const isDailyQuota =
     isQuotaError && /PerDay|FreeTier|retry in \d+h/i.test(rawMessage);
 
+  const isHighDemandError =
+    !isQuotaError &&
+    (status === 503 ||
+      statusText === "UNAVAILABLE" ||
+      /high demand|overloaded|spikes? in demand|temporarily unavailable|SERVICE_UNAVAILABLE|try again later/i.test(
+        rawMessage
+      ));
+
+  if (isHighDemandError && status < 500) {
+    status = 503;
+  }
+
   const retryMatch = rawMessage.match(
     /Please retry in\s+([0-9]+(?:\.[0-9]+)?\s*(?:ms|s|m|h)(?:[0-9hms.\s]+)?)/i
   );
@@ -387,6 +424,7 @@ function extractErrorDetails(err) {
     message: cleanMessage,
     isQuotaError,
     isDailyQuota,
+    isHighDemandError,
     isNetworkError,
     retryAfterText,
     retryAfterSeconds,
@@ -400,16 +438,17 @@ function rethrowNormalizedError(err) {
   if (err instanceof GeminiServerError) {
     throw err;
   }
-  const { status, message, isQuotaError, retryAfterText } = extractErrorDetails(err);
+  const { status, message, isQuotaError, isHighDemandError, retryAfterText } = extractErrorDetails(err);
   throw new GeminiServerError({
     message,
-    status,
-    code: isQuotaError ? "QUOTA_EXCEEDED" : "API_ERROR",
+    status: isHighDemandError && !isQuotaError ? 503 : status,
+    code: isQuotaError ? "QUOTA_EXCEEDED" : isHighDemandError ? "MODEL_OVERLOADED" : "API_ERROR",
     retryAfter: retryAfterText,
   });
 }
 
-async function withRetry(fn, signal, maxAttempts = 3) {
+async function withRetry(fn, signal, maxAttempts = 3, options = {}) {
+  const { fastFailOnOverload = false } = options;
   let lastError;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
@@ -422,25 +461,42 @@ async function withRetry(fn, signal, maxAttempts = 3) {
         throw new DOMException("Aborted", "AbortError");
       }
       lastError = err;
-      const { status, isDailyQuota, isNetworkError, retryAfterSeconds } = extractErrorDetails(err);
+      const { status, isDailyQuota, isHighDemandError, isNetworkError, retryAfterSeconds } =
+        extractErrorDetails(err);
       const retryable =
         status >= 500 ||
+        isHighDemandError ||
         isNetworkError ||
-        (status === 429 && !isDailyQuota && typeof retryAfterSeconds === "number" && retryAfterSeconds <= 4);
+        (status === 429 &&
+          !isDailyQuota &&
+          typeof retryAfterSeconds === "number" &&
+          retryAfterSeconds <= 4);
       if (!retryable || attempt === maxAttempts - 1) {
         throw err;
       }
-      const delayMs =
+      if (fastFailOnOverload && isHighDemandError && attempt >= 1) {
+        throw err;
+      }
+      const jitterMs = Math.floor(Math.random() * 350);
+      const baseDelayMs =
         status === 429 && retryAfterSeconds
           ? Math.min(4500, Math.ceil(retryAfterSeconds * 1000) + 250)
+          : isHighDemandError
+          ? fastFailOnOverload
+            ? 450 * Math.pow(2, attempt)
+            : 800 * Math.pow(2, attempt)
           : 600 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await sleepWithAbort(baseDelayMs + jitterMs, signal);
     }
   }
   throw lastError;
 }
 
-const FLASH_FALLBACK_MODELS = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+const FLASH_FALLBACK_MODELS = [
+  "gemini-4-hydrogen",
+  "gemini-helium",
+  "gemini-3.5-flash-lite",
+];
 
 async function generateContentWithModelFallback({
   ai,
@@ -454,6 +510,7 @@ async function generateContentWithModelFallback({
 
   for (let idx = 0; idx < candidateOrder.length; idx++) {
     const modelName = candidateOrder[idx];
+    const hasNext = idx < candidateOrder.length - 1;
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
     }
@@ -466,7 +523,9 @@ async function generateContentWithModelFallback({
             model: modelName,
             ...request,
           }),
-        signal
+        signal,
+        hasNext ? 2 : 3,
+        { fastFailOnOverload: hasNext }
       );
     } catch (err) {
       if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
@@ -485,11 +544,14 @@ async function generateContentWithModelFallback({
           details.isDailyQuota || isNotFoundOrUnsupported,
           details.retryAfterSeconds
         );
-        if (idx < candidateOrder.length - 1) {
+        if (hasNext) {
           continue;
         }
-      } else if (details.status >= 500 && idx < candidateOrder.length - 1) {
-        continue;
+      } else if (details.isHighDemandError || details.status >= 500) {
+        markModelTemporaryCooldown(modelName, details.isHighDemandError ? 45 * 1000 : 25 * 1000);
+        if (hasNext) {
+          continue;
+        }
       }
 
       throw err;
@@ -676,6 +738,7 @@ async function synthesizeSingleWithFallback(params) {
   let lastQuotaError = null;
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
+    const hasNext = i < candidates.length - 1;
     try {
       if (model === "gemini-4-live") {
         return await synthesizeWithLiveFallback({
@@ -687,7 +750,9 @@ async function synthesizeSingleWithFallback(params) {
         });
       }
 
-      const response = await withRetry(() => buildRequest(model), params.signal);
+      const response = await withRetry(() => buildRequest(model), params.signal, hasNext ? 2 : 3, {
+        fastFailOnOverload: hasNext,
+      });
       const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!audioBase64) {
         throw new GeminiServerError({
@@ -705,16 +770,17 @@ async function synthesizeSingleWithFallback(params) {
       const parsed = extractErrorDetails(err);
       if (parsed.isQuotaError) {
         lastQuotaError = err;
-        markModelQuotaCooldown(model, parsed.isDailyQuota);
+        markModelQuotaCooldown(model, parsed.isDailyQuota, parsed.retryAfterSeconds);
+      } else if (parsed.isHighDemandError || parsed.status >= 500) {
+        markModelTemporaryCooldown(model, parsed.isHighDemandError ? 45 * 1000 : 25 * 1000);
       }
-      const hasNext = i < candidates.length - 1;
       if (!hasNext) {
         if (lastQuotaError && !parsed.isQuotaError && parsed.status >= 500) {
           throw lastQuotaError;
         }
         throw err;
       }
-      if (!parsed.isQuotaError && parsed.status < 500) {
+      if (!parsed.isQuotaError && !parsed.isHighDemandError && parsed.status < 500) {
         throw err;
       }
     }
@@ -1314,7 +1380,9 @@ export async function synthesizeSpeechServer(params) {
                   },
                 },
               }),
-            params.signal
+            params.signal,
+            2,
+            { fastFailOnOverload: true }
           );
 
           const base64Audio =
@@ -1337,7 +1405,12 @@ export async function synthesizeSpeechServer(params) {
           }
           const parsed = extractErrorDetails(err);
           if (parsed.isQuotaError) {
-            markModelQuotaCooldown("gemini-3.8-flash-tts", parsed.isDailyQuota);
+            markModelQuotaCooldown("gemini-3.8-flash-tts", parsed.isDailyQuota, parsed.retryAfterSeconds);
+          } else if (parsed.isHighDemandError || parsed.status >= 500) {
+            markModelTemporaryCooldown(
+              "gemini-3.8-flash-tts",
+              parsed.isHighDemandError ? 45 * 1000 : 25 * 1000
+            );
           } else if (parsed.status < 500) {
             throw err;
           }
@@ -1739,7 +1812,9 @@ export async function transcribeMediaServer(params) {
                 temperature: 0.1,
               },
             }),
-          params.signal
+          params.signal,
+          2,
+          { fastFailOnOverload: true }
         );
       } catch (err) {
         if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
@@ -1752,7 +1827,17 @@ export async function transcribeMediaServer(params) {
           /not found|not supported|ListModels/i.test(parsed.message);
 
         if (parsed.isQuotaError || isNotFoundOrUnsupported) {
-          markModelQuotaCooldown("gemini-3.5-transcribe", parsed.isDailyQuota || isNotFoundOrUnsupported);
+          markModelQuotaCooldown(
+            "gemini-3.5-transcribe",
+            parsed.isDailyQuota || isNotFoundOrUnsupported,
+            parsed.retryAfterSeconds
+          );
+          response = await callHydrogenFallback();
+        } else if (parsed.isHighDemandError || parsed.status >= 500) {
+          markModelTemporaryCooldown(
+            "gemini-3.5-transcribe",
+            parsed.isHighDemandError ? 45 * 1000 : 25 * 1000
+          );
           response = await callHydrogenFallback();
         } else {
           throw err;
@@ -2813,7 +2898,9 @@ ${
               temperature: 0.05,
             },
           }),
-        params.signal
+        params.signal,
+        2,
+        { fastFailOnOverload: true }
       );
     } catch (err) {
       if (params.signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
@@ -2830,6 +2917,13 @@ ${
           "gemini-3.5-transcribe",
           parsed.isDailyQuota || isNotFoundOrUnsupported,
           parsed.retryAfterSeconds
+        );
+        return await runSinglePassTranscribeAndTranslate();
+      }
+      if (parsed.isHighDemandError || parsed.status >= 500) {
+        markModelTemporaryCooldown(
+          "gemini-3.5-transcribe",
+          parsed.isHighDemandError ? 45 * 1000 : 25 * 1000
         );
         return await runSinglePassTranscribeAndTranslate();
       }

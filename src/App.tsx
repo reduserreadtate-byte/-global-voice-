@@ -992,6 +992,18 @@ export default function App() {
           : `Temporary rate limit reached${waitNote}. Please wait a few seconds and try again, or use a billing-enabled key in Settings > Secrets.`;
       }
 
+      const isOverloaded =
+        err.code === "MODEL_OVERLOADED" ||
+        err.status === 503 ||
+        /high demand|overloaded|spikes? in demand|temporarily unavailable|SERVICE_UNAVAILABLE|UNAVAILABLE/i.test(
+          err.message
+        );
+      if (isOverloaded) {
+        return uiLang === "ar"
+          ? "النموذج يشهد ضغطاً مؤقتاً مرتفعاً حالياً (عادةً ما يزول خلال لحظات). تم التبديل تلقائياً بين النماذج البديلة، يرجى إعادة المحاولة بعد بضع ثوانٍ."
+          : "The AI model is temporarily experiencing high demand (usually brief). Automatic fallback models were also busy—please retry in a few seconds.";
+      }
+
       if (
         err.status === 403 ||
         (err.status === 400 &&

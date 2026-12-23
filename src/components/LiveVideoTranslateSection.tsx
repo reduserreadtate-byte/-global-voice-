@@ -1003,6 +1003,14 @@ export function LiveVideoTranslateSection({
                 : 45;
               cooldownUntilRef.current = Date.now() + waitSec * 1000;
               setRateLimitWaitSec(waitSec);
+            } else if (
+              err instanceof GeminiClientError &&
+              (err.status === 503 ||
+                err.code === "MODEL_OVERLOADED" ||
+                /high demand|overloaded|spikes? in demand|UNAVAILABLE/i.test(err.message))
+            ) {
+              cooldownUntilRef.current = Date.now() + 12 * 1000;
+              setRateLimitWaitSec(12);
             }
             const msg = formatApiError(err, "Live batch translation failed.");
             setErrorMessage(msg);
