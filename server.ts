@@ -262,6 +262,10 @@ async function startServer() {
         typeof body.batchEndSec === "number" && Number.isFinite(body.batchEndSec)
           ? body.batchEndSec
           : batchStartSec + 4;
+      const wavDurationSec =
+        typeof body.wavDurationSec === "number" && Number.isFinite(body.wavDurationSec)
+          ? body.wavDurationSec
+          : undefined;
 
       const result = await translateLiveVideoAudioServer({
         audioBase64,
@@ -269,6 +273,7 @@ async function startServer() {
         targetLanguageLabel,
         batchStartSec,
         batchEndSec,
+        wavDurationSec,
         previousContext,
         signal: controller.signal,
       });
@@ -324,7 +329,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== "production" || !fs.existsSync(distIndexPath)) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: "spa",
     });
     app.use(vite.middlewares);

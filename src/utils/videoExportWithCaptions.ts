@@ -1,176 +1,89 @@
 import {
-  ArrayBufferTarget as Mp4ArrayBufferTarget,
-  Muxer as Mp4Muxer,
-} from "mp4-muxer";
-import {
-  ArrayBufferTarget as WebmArrayBufferTarget,
-  Muxer as WebmMuxer,
-} from "webm-muxer";
-import type { VideoTranslatedSegment } from "../services/geminiService";
-import {
   detectTextDirection,
-  resolveSmartTrackingState,
-  sanitizeCaptionForTargetLanguage,
+  getShiftedCueWindow,
+  type TimelineSegmentLike,
 } from "./videoLiveAudio";
 
-export type CaptionOverlayStyle = "box" | "cinema" | "outline";
-export type CaptionFontSize = "sm" | "md" | "lg";
-export type CaptionOverlayPosition = "bottom" | "top";
+export type CaptionVisualStyle = "dark-box" | "outline" | "cinema-bar";
+export type CaptionPosition = "bottom" | "top";
 
-export interface ExportVideoWithCaptionsOptions {
-  videoSrc: string;
-  isRemoteUrl?: boolean;
-  sourceBlob?: Blob;
-  sourceFileSizeBytes?: number;
-  fileNameBase?: string;
-  segments: VideoTranslatedSegment[];
-  targetLanguageLabel: string;
-  detectedSourceLanguage: string;
-  overlayPosition: CaptionOverlayPosition;
-  captionFontSize: CaptionFontSize;
-  captionStyle: CaptionOverlayStyle;
-  wordFollow: boolean;
-  showOriginalText: boolean;
-  allowArabicScript: boolean;
-  preserveExactText?: boolean;
+export interface CaptionOverlayStyle {
+  visualStyle: CaptionVisualStyle;
+  position: CaptionPosition;
+  fontSizeScale: number; // e.g., 0.85, 1, 1.2, 1.4
+  showOriginal: boolean;
   syncOffsetSec: number;
+}
+
+export interface VideoExportOptions {
+  videoUrl: string;
+  segments: TimelineSegmentLike[];
+  style: CaptionOverlayStyle;
+  onProgress?: (pct: number) => void;
   signal?: AbortSignal;
-  onProgress?: (progress: {
-    percent: number;
-    currentSec: number;
-    durationSec: number;
-  }) => void;
 }
 
-export interface ExportVideoWithCaptionsResult {
-  blob: Blob;
-  mimeType: string;
-  extension: "mp4" | "webm";
-  fileName: string;
-  width: number;
-  height: number;
-}
-
-type VideoFrameCallbackMetadata = {
-  presentationTime: number;
-  expectedDisplayTime: number;
-  width: number;
-  height: number;
-  mediaTime: number;
-  presentedFrames: number;
-};
-
-type VideoFrameCallbackHandle = number;
-type VideoWithFrameCallback = HTMLVideoElement & {
-  requestVideoFrameCallback?: (
-    callback: (now: number, metadata: VideoFrameCallbackMetadata) => void
-  ) => VideoFrameCallbackHandle;
-  cancelVideoFrameCallback?: (handle: VideoFrameCallbackHandle) => void;
-};
-
-function computeHighFidelityVideoBitrate(
-  width: number,
-  height: number,
-  durationSec: number,
-  sourceFileSizeBytes?: number
-): number {
-  const pixels = width * height;
-  let floorBps = 4_500_000;
-  let ceilingBps = 14_000_000;
-  if (pixels >= 3840 * 2160) {
-    floorBps = 22_000_000;
-    ceilingBps = 36_000_000;
-  } else if (pixels >= 2560 * 1440) {
-    floorBps = 14_000_000;
-    ceilingBps = 24_000_000;
-  } else if (pixels >= 1920 * 1080) {
-    floorBps = 9_000_000;
-    ceilingBps = 18_000_000;
-  } else if (pixels >= 1280 * 720) {
-    floorBps = 6_000_000;
-    ceilingBps = 12_000_000;
-  }
-
-  let sourceScaledBps = 0;
-  if (sourceFileSizeBytes && sourceFileSizeBytes > 0 && durationSec > 0.5) {
-    const sourceTotalBps = (sourceFileSizeBytes * 8) / durationSec;
-    // Preserve original clarity with 1.25x headroom while avoiding huge VBV keyframe spikes that cause playback stutters
-    sourceScaledBps = Math.round(sourceTotalBps * 1.25);
-  }
-
-  return Math.min(ceilingBps, Math.max(floorBps, sourceScaledBps));
-}
-
-function buildExportFileName(
-  fileNameBase: string | undefined,
-  extension: "mp4" | "webm"
-): string {
-  const cleanBase =
-    (fileNameBase || "translated-video")
-      .replace(/\.[^.]+$/, "")
-      .replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "translated-video";
-  return `${cleanBase}-subtitled.${extension}`;
-}
-
-function wrapCanvasText(
+/** Wraps text for canvas rendering with character-level fallback for very long unspaced words. */
+export function wrapCanvasText(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number
 ): string[] {
-  const paragraphs = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const paragraphs = String(text || "").split(/\r?\n/);
   const lines: string[] = [];
 
-  for (const para of paragraphs) {
-    const clean = para.trim();
-    if (!clean) continue;
-    const words = clean.split(/\s+/);
-    let current = "";
+  for (const paragraph of paragraphs) {
+    const trimmed = paragraph.trim();
+    if (!trimmed) continue;
+
+    const words = trimmed.split(/\s+/);
+    let currentLine = "";
 
     for (const word of words) {
-      if (ctx.measureText(word).width > maxWidth) {
-        if (current) {
-          lines.push(current);
-          current = "";
-        }
-        let slice = "";
-        for (const ch of word) {
-          const nextSlice = slice + ch;
-          if (slice && ctx.measureText(nextSlice).width > maxWidth) {
-            lines.push(slice);
-            slice = ch;
-          } else {
-            slice = nextSlice;
-          }
-        }
-        current = slice;
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        currentLine = candidate;
         continue;
       }
 
-      const candidate = current ? `${current} ${word}` : word;
-      if (ctx.measureText(candidate).width <= maxWidth || !current) {
-        current = candidate;
+      if (currentLine) {
+        lines.push(currentLine);
+        currentLine = "";
+      }
+
+      // If single word exceeds maxWidth, split cleanly at character boundary
+      if (ctx.measureText(word).width > maxWidth) {
+        let chunk = "";
+        for (const ch of Array.from(word)) {
+          const next = chunk + ch;
+          if (chunk && ctx.measureText(next).width > maxWidth) {
+            lines.push(chunk);
+            chunk = ch;
+          } else {
+            chunk = next;
+          }
+        }
+        currentLine = chunk;
       } else {
-        lines.push(current);
-        current = word;
+        currentLine = word;
       }
     }
-    if (current) {
-      lines.push(current);
-    }
+
+    if (currentLine) lines.push(currentLine);
   }
+
   return lines;
 }
 
-function drawRoundedRectPath(
+function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
   h: number,
   r: number
-) {
-  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
   ctx.moveTo(x + radius, y);
   ctx.lineTo(x + w - radius, y);
@@ -184,1662 +97,235 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
-interface CachedCaptionLayer {
-  drawAtTime: (
-    targetCtx: CanvasRenderingContext2D,
-    currentTimeSec: number
-  ) => void;
-}
-
-/**
- * Caches the rendered caption box on a compact transparent offscreen canvas
- * so each video frame only pays a single fast drawImage blit (<0.2ms) instead
- * of repeated text shaping/wrapping on every frame.
- */
-function createCachedCaptionRenderer(
-  canvasWidth: number,
-  canvasHeight: number,
-  options: ExportVideoWithCaptionsOptions
-): CachedCaptionLayer {
-  const boxCanvas = document.createElement("canvas");
-  const boxCtx = boxCanvas.getContext("2d");
-
-  let lastBitmapKey = "";
-  let cachedBoxX = 0;
-  let cachedBoxY = 0;
-  let cachedDrawX = 0;
-  let cachedDrawY = 0;
-  let cachedBoxW = 0;
-  let cachedBoxH = 0;
-  let cachedCornerRadius = 0;
-  let cachedCaptionDir: "rtl" | "ltr" = "ltr";
-  let hasCachedBitmap = false;
-
-  let lastLayoutId = "";
-  let cachedLayout: {
-    mainText: string;
-    mainLines: string[];
-    origLines: string[];
-    captionDir: "rtl" | "ltr";
-    origDir: "rtl" | "ltr";
-    boxWidth: number;
-    boxHeight: number;
-    boxX: number;
-    boxY: number;
-    cornerRadius: number;
-    gapBetween: number;
-  } | null = null;
-
-  const fontStack =
-    '"IBM Plex Sans Arabic", "Plus Jakarta Sans", "Segoe UI", Tahoma, Arial, sans-serif';
-
-  const shortSide = Math.min(canvasWidth, canvasHeight);
-  const scale = Math.max(0.55, Math.min(3.2, shortSide / 720));
-  const mainFontPx = Math.round(
-    (options.captionFontSize === "sm"
-      ? 24
-      : options.captionFontSize === "md"
-      ? 30
-      : 36) * scale
-  );
-  const origFontPx = Math.round(mainFontPx * 0.66);
-  const lineHeightMain = Math.round(mainFontPx * 1.36);
-  const lineHeightOrig = Math.round(origFontPx * 1.32);
-
-  const maxBoxWidth = Math.round(canvasWidth * 0.88);
-  const padX = Math.round(24 * scale);
-  const padY = Math.round(14 * scale);
-  const maxTextWidth = maxBoxWidth - padX * 2;
-  const strokePad = options.captionStyle === "outline" ? Math.ceil(8 * scale) : 4;
-
-  const drawProgressHairline = (
-    targetCtx: CanvasRenderingContext2D,
-    barPct: number
-  ) => {
-    if (barPct <= 0 || options.captionStyle === "outline" || cachedBoxW <= 0) {
-      return;
-    }
-    const barH = Math.max(2, Math.round(3 * scale));
-    targetCtx.save();
-    drawRoundedRectPath(
-      targetCtx,
-      cachedBoxX,
-      cachedBoxY,
-      cachedBoxW,
-      cachedBoxH,
-      cachedCornerRadius
-    );
-    targetCtx.clip();
-    targetCtx.fillStyle = "rgba(255, 255, 255, 0.12)";
-    targetCtx.fillRect(
-      cachedBoxX,
-      cachedBoxY + cachedBoxH - barH,
-      cachedBoxW,
-      barH
-    );
-    targetCtx.fillStyle = "#34d399";
-    const fillW = Math.round((cachedBoxW * barPct) / 100);
-    if (cachedCaptionDir === "rtl") {
-      targetCtx.fillRect(
-        cachedBoxX + cachedBoxW - fillW,
-        cachedBoxY + cachedBoxH - barH,
-        fillW,
-        barH
-      );
-    } else {
-      targetCtx.fillRect(
-        cachedBoxX,
-        cachedBoxY + cachedBoxH - barH,
-        fillW,
-        barH
-      );
-    }
-    targetCtx.restore();
-  };
-
-  return {
-    drawAtTime: (targetCtx, currentTimeSec) => {
-      const smart = resolveSmartTrackingState(
-        options.segments,
-        currentTimeSec,
-        options.syncOffsetSec,
-        Boolean(options.preserveExactText)
-      );
-      const active = smart.displaySegment;
-      if (!active) {
-        lastBitmapKey = "";
-        hasCachedBitmap = false;
-        return;
-      }
-
-      const mainText = options.preserveExactText
-        ? active.translatedText.trim()
-        : sanitizeCaptionForTargetLanguage(
-            active.translatedText,
-            options.allowArabicScript
-          );
-      if (!mainText) {
-        lastBitmapKey = "";
-        hasCachedBitmap = false;
-        return;
-      }
-
-      const sanitizedWords = mainText.trim().split(/\s+/).filter(Boolean);
-      const totalWords = sanitizedWords.length;
-      const highlightedWordsSafe =
-        totalWords > 0
-          ? Math.max(
-              1,
-              Math.min(
-                totalWords,
-                Math.ceil((Math.max(0, smart.progressPct) / 100) * totalWords)
-              )
-            )
-          : 0;
-      const hasMixedBidiInText =
-        /[\u0590-\u07FF\uFB1D-\uFDFF\uFE70-\uFEFC]/.test(mainText) &&
-        /[A-Za-z0-9]/.test(mainText);
-      const shouldHighlightWords =
-        !options.preserveExactText &&
-        options.wordFollow &&
-        !smart.isBridgedHold &&
-        totalWords > 1 &&
-        !hasMixedBidiInText;
-
-      const barBucket =
-        options.captionStyle !== "outline"
-          ? Math.round(smart.progressPct / 2) * 2
-          : 0;
-      const wordBucket = shouldHighlightWords ? highlightedWordsSafe : 0;
-      const bitmapKey = `${active.id}|${wordBucket}|${smart.isBridgedHold ? 1 : 0}`;
-
-      if (boxCtx && bitmapKey === lastBitmapKey && hasCachedBitmap) {
-        targetCtx.drawImage(boxCanvas, cachedDrawX, cachedDrawY);
-        drawProgressHairline(targetCtx, barBucket);
-        return;
-      }
-
-      if (!boxCtx) return;
-
-      if (!cachedLayout || lastLayoutId !== active.id || cachedLayout.mainText !== mainText) {
-        const captionDir = detectTextDirection(
-          mainText,
-          options.preserveExactText ? "" : options.targetLanguageLabel
-        );
-        const origDir = detectTextDirection(
-          active.originalText,
-          options.preserveExactText ? "" : options.detectedSourceLanguage
-        );
-
-        boxCtx.font = `700 ${mainFontPx}px ${fontStack}`;
-        const mainLines = wrapCanvasText(boxCtx, mainText, maxTextWidth);
-
-        const originalAllowed =
-          options.showOriginalText &&
-          Boolean(active.originalText) &&
-          active.originalText.trim() !== mainText.trim();
-
-        let origLines: string[] = [];
-        if (originalAllowed) {
-          boxCtx.font = `500 ${origFontPx}px ${fontStack}`;
-          origLines = wrapCanvasText(boxCtx, active.originalText, maxTextWidth);
-        }
-
-        let widestLine = 0;
-        boxCtx.font = `700 ${mainFontPx}px ${fontStack}`;
-        for (const ln of mainLines) {
-          widestLine = Math.max(widestLine, boxCtx.measureText(ln).width);
-        }
-        if (origLines.length > 0) {
-          boxCtx.font = `500 ${origFontPx}px ${fontStack}`;
-          for (const ln of origLines) {
-            widestLine = Math.max(widestLine, boxCtx.measureText(ln).width);
-          }
-        }
-
-        const boxWidth = Math.min(
-          maxBoxWidth,
-          Math.max(Math.round(200 * scale), Math.ceil(widestLine) + padX * 2)
-        );
-        const gapBetween = origLines.length > 0 ? Math.round(6 * scale) : 0;
-        const boxHeight =
-          padY * 2 +
-          mainLines.length * lineHeightMain +
-          gapBetween +
-          origLines.length * lineHeightOrig;
-
-        const marginY = Math.round(canvasHeight * 0.065);
-        const boxX = Math.round((canvasWidth - boxWidth) / 2);
-        const boxY =
-          options.overlayPosition === "top"
-            ? marginY
-            : Math.max(marginY, canvasHeight - marginY - boxHeight);
-
-        const cornerRadius =
-          options.captionStyle === "cinema"
-            ? Math.min(28 * scale, boxHeight / 2)
-            : Math.round(14 * scale);
-
-        lastLayoutId = active.id;
-        cachedLayout = {
-          mainText,
-          mainLines,
-          origLines,
-          captionDir,
-          origDir,
-          boxWidth,
-          boxHeight,
-          boxX,
-          boxY,
-          cornerRadius,
-          gapBetween,
-        };
-      }
-
-      const {
-        mainLines,
-        origLines,
-        captionDir,
-        origDir,
-        boxWidth,
-        boxHeight,
-        boxX,
-        boxY,
-        cornerRadius,
-        gapBetween,
-      } = cachedLayout;
-
-      const bmpW = boxWidth + strokePad * 2;
-      const bmpH = boxHeight + strokePad * 2;
-      if (boxCanvas.width !== bmpW || boxCanvas.height !== bmpH) {
-        boxCanvas.width = bmpW;
-        boxCanvas.height = bmpH;
-      } else {
-        boxCtx.clearRect(0, 0, bmpW, bmpH);
-      }
-
-      const localX = strokePad;
-      const localY = strokePad;
-
-      boxCtx.save();
-      boxCtx.textBaseline = "middle";
-      boxCtx.textAlign = "center";
-
-      if (options.captionStyle !== "outline") {
-        boxCtx.fillStyle =
-          options.captionStyle === "cinema"
-            ? "rgba(9, 9, 11, 0.90)"
-            : "rgba(0, 0, 0, 0.80)";
-        drawRoundedRectPath(
-          boxCtx,
-          localX,
-          localY,
-          boxWidth,
-          boxHeight,
-          cornerRadius
-        );
-        boxCtx.fill();
-
-        boxCtx.strokeStyle =
-          options.captionStyle === "cinema"
-            ? "rgba(52, 211, 153, 0.28)"
-            : "rgba(255, 255, 255, 0.14)";
-        boxCtx.lineWidth = Math.max(1, Math.round(1.5 * scale));
-        boxCtx.stroke();
-      }
-
-      boxCtx.font = `700 ${mainFontPx}px ${fontStack}`;
-      boxCtx.direction = captionDir;
-      boxCtx.textAlign = "center";
-
-      const localCenterX = localX + boxWidth / 2;
-      let cursorY = localY + padY + lineHeightMain / 2;
-
-      if (!shouldHighlightWords) {
-        for (const line of mainLines) {
-          if (options.captionStyle === "outline") {
-            boxCtx.lineJoin = "round";
-            boxCtx.strokeStyle = "rgba(0, 0, 0, 0.92)";
-            boxCtx.lineWidth = Math.max(3, Math.round(5 * scale));
-            boxCtx.strokeText(line, localCenterX, cursorY, maxTextWidth);
-          }
-          boxCtx.fillStyle = smart.isBridgedHold
-            ? "rgba(255, 255, 255, 0.88)"
-            : "#ffffff";
-          boxCtx.fillText(line, localCenterX, cursorY, maxTextWidth);
-          cursorY += lineHeightMain;
-        }
-      } else {
-        let globalWordIdx = 0;
-        const spaceWidth = boxCtx.measureText(" ").width;
-
-        for (const line of mainLines) {
-          const lineWords = line.split(/\s+/).filter(Boolean);
-          const wordWidths = lineWords.map((w) => boxCtx.measureText(w).width);
-          const totalLineW =
-            wordWidths.reduce((sum, w) => sum + w, 0) +
-            Math.max(0, lineWords.length - 1) * spaceWidth;
-
-          let wordCursorX =
-            captionDir === "rtl"
-              ? localCenterX + totalLineW / 2
-              : localCenterX - totalLineW / 2;
-
-          for (let i = 0; i < lineWords.length; i++) {
-            const w = lineWords[i];
-            const wWidth = wordWidths[i];
-            const isCurrent = globalWordIdx === highlightedWordsSafe - 1;
-            const isSpoken = globalWordIdx < highlightedWordsSafe;
-
-            const wordCenterX =
-              captionDir === "rtl"
-                ? wordCursorX - wWidth / 2
-                : wordCursorX + wWidth / 2;
-
-            if (options.captionStyle === "outline") {
-              boxCtx.lineJoin = "round";
-              boxCtx.strokeStyle = "rgba(0, 0, 0, 0.92)";
-              boxCtx.lineWidth = Math.max(3, Math.round(5 * scale));
-              boxCtx.strokeText(w, wordCenterX, cursorY);
-            }
-
-            boxCtx.fillStyle = isCurrent
-              ? "#6ee7b7"
-              : isSpoken
-              ? "#ffffff"
-              : "rgba(212, 212, 216, 0.78)";
-            boxCtx.fillText(w, wordCenterX, cursorY);
-
-            if (captionDir === "rtl") {
-              wordCursorX -= wWidth + spaceWidth;
-            } else {
-              wordCursorX += wWidth + spaceWidth;
-            }
-            globalWordIdx += 1;
-          }
-
-          cursorY += lineHeightMain;
-        }
-      }
-
-      if (origLines.length > 0) {
-        cursorY += gapBetween - (lineHeightMain - lineHeightOrig) / 2;
-        boxCtx.font = `500 ${origFontPx}px ${fontStack}`;
-        boxCtx.direction = origDir;
-        for (const line of origLines) {
-          if (options.captionStyle === "outline") {
-            boxCtx.lineJoin = "round";
-            boxCtx.strokeStyle = "rgba(0, 0, 0, 0.9)";
-            boxCtx.lineWidth = Math.max(2, Math.round(3.5 * scale));
-            boxCtx.strokeText(line, localCenterX, cursorY);
-          }
-          boxCtx.fillStyle = "rgba(228, 228, 231, 0.92)";
-          boxCtx.fillText(line, localCenterX, cursorY);
-          cursorY += lineHeightOrig;
-        }
-      }
-
-      boxCtx.restore();
-
-      cachedBoxX = boxX;
-      cachedBoxY = boxY;
-      cachedDrawX = boxX - strokePad;
-      cachedDrawY = boxY - strokePad;
-      cachedBoxW = boxWidth;
-      cachedBoxH = boxHeight;
-      cachedCornerRadius = cornerRadius;
-      cachedCaptionDir = captionDir;
-      lastBitmapKey = bitmapKey;
-      hasCachedBitmap = true;
-
-      targetCtx.drawImage(boxCanvas, cachedDrawX, cachedDrawY);
-      drawProgressHairline(targetCtx, barBucket);
-    },
-  };
-}
-
-function attachHiddenVideoForActiveDecode(video: HTMLVideoElement): () => void {
-  // Keep video inside viewport bounds with 0.01 opacity so Chromium never culls or stalls requestVideoFrameCallback
-  video.style.position = "fixed";
-  video.style.right = "0";
-  video.style.bottom = "0";
-  video.style.width = "12px";
-  video.style.height = "12px";
-  video.style.opacity = "0.01";
-  video.style.pointerEvents = "none";
-  video.style.zIndex = "50";
-  video.setAttribute("aria-hidden", "true");
-  document.body.appendChild(video);
-  return () => {
-    try {
-      video.remove();
-    } catch {
-      // Ignore
-    }
-  };
-}
-
-async function prepareVideoElementForExport(
-  video: VideoWithFrameCallback,
-  signal?: AbortSignal
-): Promise<{ width: number; height: number; durationSec: number }> {
-  await new Promise<void>((resolve, reject) => {
-    if (video.readyState >= 4) {
-      resolve();
-      return;
-    }
-    let fallbackTimer = 0;
-    const onThrough = () => {
-      detach();
-      resolve();
-    };
-    const onCanPlay = () => {
-      if (video.readyState >= 4) {
-        onThrough();
-      } else if (!fallbackTimer) {
-        fallbackTimer = window.setTimeout(onThrough, 600);
-      }
-    };
-    const onError = () => {
-      detach();
-      reject(new Error("EXPORT_VIDEO_LOAD_FAILED"));
-    };
-    const onAbort = () => {
-      detach();
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    const detach = () => {
-      if (fallbackTimer) {
-        window.clearTimeout(fallbackTimer);
-        fallbackTimer = 0;
-      }
-      video.removeEventListener("canplaythrough", onThrough);
-      video.removeEventListener("canplay", onCanPlay);
-      video.removeEventListener("error", onError);
-      signal?.removeEventListener("abort", onAbort);
-    };
-    video.addEventListener("canplaythrough", onThrough);
-    video.addEventListener("canplay", onCanPlay);
-    video.addEventListener("error", onError);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-
-  if (video.currentTime > 0.005) {
-    await new Promise<void>((resolve) => {
-      const onSeeked = () => {
-        video.removeEventListener("seeked", onSeeked);
-        resolve();
-      };
-      video.addEventListener("seeked", onSeeked, { once: true });
-      video.currentTime = 0;
-    });
-  } else {
-    video.currentTime = 0;
-  }
-
-  // Allow browser one animation frame to ensure decoded frame 0 texture is uploaded
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-
-  const rawW = video.videoWidth || 1280;
-  const rawH = video.videoHeight || 720;
-  const width = Math.max(2, rawW - (rawW % 2));
-  const height = Math.max(2, rawH - (rawH % 2));
-  const durationSec =
-    Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-
-  return { width, height, durationSec };
-}
-
-async function resolveExportMediaBlob(
-  options: ExportVideoWithCaptionsOptions
-): Promise<{
-  blob: Blob | null;
-  audioBuffer: AudioBuffer | null;
-  sourceBytes: number;
-}> {
-  let blob = options.sourceBlob ?? null;
-  let sourceBytes = options.sourceFileSizeBytes || blob?.size || 0;
-
-  if (!blob) {
-    try {
-      const res = await fetch(options.videoSrc, {
-        mode: options.isRemoteUrl ? "cors" : "same-origin",
-        signal: options.signal,
-      });
-      if (res.ok) {
-        blob = await res.blob();
-        sourceBytes = Math.max(sourceBytes, blob.size);
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        throw err;
-      }
-      return { blob: null, audioBuffer: null, sourceBytes };
-    }
-  }
-
-  if (!blob) return { blob: null, audioBuffer: null, sourceBytes };
-
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext })
-      .webkitAudioContext;
-  if (!AudioCtx) return { blob, audioBuffer: null, sourceBytes };
-
-  const ctx = new AudioCtx();
-  try {
-    const arr = await blob.arrayBuffer();
-    if (options.signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    const decoded = await ctx.decodeAudioData(arr);
-    return { blob, audioBuffer: decoded, sourceBytes };
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
-    }
-    return { blob, audioBuffer: null, sourceBytes };
-  } finally {
-    ctx.close().catch(() => undefined);
-  }
-}
-
-async function resampleAudioBuffer(
-  buffer: AudioBuffer,
-  targetSampleRate: number,
-  targetChannels: number
-): Promise<AudioBuffer> {
-  if (
-    buffer.sampleRate === targetSampleRate &&
-    buffer.numberOfChannels === targetChannels
-  ) {
-    return buffer;
-  }
-  const length = Math.max(
-    1,
-    Math.ceil(buffer.duration * targetSampleRate)
-  );
-  const offline = new OfflineAudioContext(
-    targetChannels,
-    length,
-    targetSampleRate
-  );
-  const src = offline.createBufferSource();
-  src.buffer = buffer;
-  src.connect(offline.destination);
-  src.start(0);
-  return await offline.startRendering();
-}
-
-interface WebCodecsPipelinePlan {
-  container: "mp4" | "webm";
-  mimeType: string;
-  videoConfig: VideoEncoderConfig;
-  muxerVideoCodec: "avc" | "vp9" | "V_VP9" | "V_VP8";
-  audioConfig: AudioEncoderConfig | null;
-  muxerAudioCodec: "aac" | "opus" | "A_OPUS" | null;
-}
-
-function getH264CandidatesForResolution(width: number, height: number): string[] {
-  const pixels = width * height;
-  if (pixels <= 1280 * 720) {
-    return [
-      "avc1.640020", // High L3.2
-      "avc1.640028", // High L4.0
-      "avc1.4D401F", // Main L3.1
-      "avc1.64002A", // High L4.2
-      "avc1.42E01F", // Baseline L3.1
-    ];
-  }
-  if (pixels <= 1920 * 1080) {
-    return [
-      "avc1.64002A", // High Profile L4.2 (1080p60 native)
-      "avc1.640028", // High Profile L4.0 (1080p30)
-      "avc1.4D4028", // Main Profile L4.0
-      "avc1.640033", // High Profile L5.1
-      "avc1.42E028", // Baseline L4.0
-    ];
-  }
-  return [
-    "avc1.640033", // High Profile L5.1 (4K)
-    "avc1.640032", // High Profile L5.0
-    "avc1.64002A", // High Profile L4.2
-    "avc1.4D4028", // Main Profile L4.0
-  ];
-}
-
-async function resolveWebCodecsPlan(
+function drawCaptionOverlay(
+  ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  bitrate: number,
-  audioBuffer: AudioBuffer | null,
-  preferWebmOnly = false
-): Promise<WebCodecsPipelinePlan | null> {
-  if (
-    typeof VideoEncoder === "undefined" ||
-    typeof VideoFrame === "undefined"
-  ) {
-    return null;
+  segment: TimelineSegmentLike,
+  style: CaptionOverlayStyle
+): void {
+  const translated = segment.translatedText.trim();
+  const original = style.showOriginal ? segment.originalText.trim() : "";
+  if (!translated && !original) return;
+
+  const baseSize = Math.max(18, Math.round((height / 24) * style.fontSizeScale));
+  const subSize = Math.max(14, Math.round(baseSize * 0.72));
+  const maxWidth = width * 0.86;
+  const lineHeight = baseSize * 1.38;
+  const subLineHeight = subSize * 1.35;
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "center";
+
+  ctx.font = `600 ${baseSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`;
+  const mainLines = translated ? wrapCanvasText(ctx, translated, maxWidth) : [];
+
+  ctx.font = `400 ${subSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`;
+  const subLines = original ? wrapCanvasText(ctx, original, maxWidth) : [];
+
+  const totalTextHeight =
+    mainLines.length * lineHeight +
+    subLines.length * subLineHeight +
+    (mainLines.length && subLines.length ? 8 : 0);
+
+  let widestLine = 0;
+  ctx.font = `600 ${baseSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`;
+  for (const line of mainLines) widestLine = Math.max(widestLine, ctx.measureText(line).width);
+  ctx.font = `400 ${subSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`;
+  for (const line of subLines) widestLine = Math.max(widestLine, ctx.measureText(line).width);
+
+  const padX = Math.round(baseSize * 0.8);
+  const padY = Math.round(baseSize * 0.48);
+  const boxW = Math.min(width * 0.94, widestLine + padX * 2);
+  const boxH = totalTextHeight + padY * 2;
+  const boxX = (width - boxW) / 2;
+  const marginY = Math.max(24, height * 0.08);
+  const boxY = style.position === "top" ? marginY : height - marginY - boxH;
+
+  if (style.visualStyle === "cinema-bar") {
+    ctx.fillStyle = "rgba(8, 10, 14, 0.82)";
+    ctx.fillRect(0, boxY - 4, width, boxH + 8);
+  } else if (style.visualStyle === "dark-box") {
+    ctx.fillStyle = "rgba(8, 10, 14, 0.74)";
+    drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 10);
+    ctx.fill();
   }
 
-  const h264Candidates = getH264CandidatesForResolution(width, height);
-
-  const tryVideoSupport = async (
-    codecs: string[]
-  ): Promise<VideoEncoderConfig | null> => {
-    for (const codec of codecs) {
-      const qualityConfig: VideoEncoderConfig = {
-        codec,
-        width,
-        height,
-        bitrate,
-        framerate: 30,
-        bitrateMode: "variable",
-        latencyMode: "realtime",
-        hardwareAcceleration: "no-preference",
-      };
+  let cursorY = boxY + padY;
+  const drawLines = (lines: string[], font: string, color: string, lh: number) => {
+    ctx.font = font;
+    ctx.fillStyle = color;
+    for (const line of lines) {
+      const dir = detectTextDirection(line);
       try {
-        const res = await VideoEncoder.isConfigSupported(qualityConfig);
-        if (res.supported && res.config) {
-          return res.config;
-        }
+        (ctx as unknown as { direction?: string }).direction = dir;
       } catch {
-        // Retry minimal realtime config
+        // Ignore older browsers
       }
-
-      const minimalRealtimeConfig: VideoEncoderConfig = {
-        codec,
-        width,
-        height,
-        bitrate,
-        latencyMode: "realtime",
-      };
-      try {
-        const res = await VideoEncoder.isConfigSupported(minimalRealtimeConfig);
-        if (res.supported && res.config) {
-          return res.config;
-        }
-      } catch {
-        // Continue to next codec
+      const centerY = cursorY + lh / 2;
+      if (style.visualStyle === "outline") {
+        ctx.lineWidth = Math.max(3, baseSize * 0.14);
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.92)";
+        ctx.lineJoin = "round";
+        ctx.strokeText(line, width / 2, centerY);
       }
-    }
-    return null;
-  };
-
-  const channels = audioBuffer
-    ? Math.min(2, Math.max(1, audioBuffer.numberOfChannels))
-    : 0;
-  const rawSampleRate = audioBuffer ? audioBuffer.sampleRate : 48000;
-  const targetAudioBitrate = channels === 1 ? 128_000 : 192_000;
-
-  if (!preferWebmOnly) {
-    // 1) Prefer crisp High-Profile MP4 (H.264 + AAC) when supported
-    const h264Config = await tryVideoSupport(h264Candidates);
-    if (h264Config) {
-      if (!audioBuffer) {
-        return {
-          container: "mp4",
-          mimeType: "video/mp4",
-          videoConfig: h264Config,
-          muxerVideoCodec: "avc",
-          audioConfig: null,
-          muxerAudioCodec: null,
-        };
-      }
-      if (typeof AudioEncoder !== "undefined" && typeof AudioData !== "undefined") {
-        const aacSampleRate =
-          rawSampleRate === 44100 || rawSampleRate === 48000
-            ? rawSampleRate
-            : 48000;
-        const aacCfg: AudioEncoderConfig = {
-          codec: "mp4a.40.2",
-          numberOfChannels: channels,
-          sampleRate: aacSampleRate,
-          bitrate: targetAudioBitrate,
-        };
-        try {
-          const aacSupport = await AudioEncoder.isConfigSupported(aacCfg);
-          if (aacSupport.supported && aacSupport.config) {
-            return {
-              container: "mp4",
-              mimeType: "video/mp4",
-              videoConfig: h264Config,
-              muxerVideoCodec: "avc",
-              audioConfig: aacSupport.config,
-              muxerAudioCodec: "aac",
-            };
-          }
-        } catch {
-          // Try Opus-in-MP4 or WebM fallback below
-        }
-
-        // MP4 also supports H.264 + Opus if AAC encoder is unavailable (e.g. Linux Chromium)
-        const opusInMp4Cfg: AudioEncoderConfig = {
-          codec: "opus",
-          numberOfChannels: channels,
-          sampleRate: 48000,
-          bitrate: targetAudioBitrate,
-        };
-        try {
-          const opusSupport = await AudioEncoder.isConfigSupported(opusInMp4Cfg);
-          if (opusSupport.supported && opusSupport.config) {
-            return {
-              container: "mp4",
-              mimeType: "video/mp4",
-              videoConfig: h264Config,
-              muxerVideoCodec: "avc",
-              audioConfig: opusSupport.config,
-              muxerAudioCodec: "opus",
-            };
-          }
-        } catch {
-          // Fall back to WebM
-        }
-      }
-    }
-  }
-
-  // 2) Fallback to WebM (VP8 first for fast reliable encoding, or VP9 + Opus)
-  const vpConfig = await tryVideoSupport([
-    "vp8",
-    "vp09.00.41.08",
-    "vp09.00.31.08",
-  ]);
-  if (vpConfig) {
-    const isVp9 = vpConfig.codec.startsWith("vp09");
-    if (!audioBuffer) {
-      return {
-        container: "webm",
-        mimeType: isVp9 ? "video/webm;codecs=vp9" : "video/webm;codecs=vp8",
-        videoConfig: vpConfig,
-        muxerVideoCodec: isVp9 ? "V_VP9" : "V_VP8",
-        audioConfig: null,
-        muxerAudioCodec: null,
-      };
-    }
-
-    if (typeof AudioEncoder !== "undefined" && typeof AudioData !== "undefined") {
-      const opusCfg: AudioEncoderConfig = {
-        codec: "opus",
-        numberOfChannels: channels,
-        sampleRate: 48000,
-        bitrate: targetAudioBitrate,
-      };
-      try {
-        const opusSupport = await AudioEncoder.isConfigSupported(opusCfg);
-        if (opusSupport.supported && opusSupport.config) {
-          return {
-            container: "webm",
-            mimeType: isVp9
-              ? "video/webm;codecs=vp9,opus"
-              : "video/webm;codecs=vp8,opus",
-            videoConfig: vpConfig,
-            muxerVideoCodec: isVp9 ? "V_VP9" : "V_VP8",
-            audioConfig: opusSupport.config,
-            muxerAudioCodec: "A_OPUS",
-          };
-        }
-      } catch {
-        // Fall through
-      }
-    }
-  }
-
-  return null;
-}
-
-interface EncodedAudioPacket {
-  chunk: EncodedAudioChunk;
-  meta?: EncodedAudioChunkMetadata;
-  normalizedTimestampUs: number;
-}
-
-async function encodeAudioBufferToQueue(
-  audioBuffer: AudioBuffer,
-  audioConfig: AudioEncoderConfig,
-  signal?: AbortSignal
-): Promise<EncodedAudioPacket[]> {
-  const targetRate = audioConfig.sampleRate;
-  const targetChannels = audioConfig.numberOfChannels;
-  const normalized = await resampleAudioBuffer(
-    audioBuffer,
-    targetRate,
-    targetChannels
-  );
-
-  const rawPackets: Array<{
-    chunk: EncodedAudioChunk;
-    meta?: EncodedAudioChunkMetadata;
-  }> = [];
-  let encoderError: Error | null = null;
-  const encoder = new AudioEncoder({
-    output: (chunk, meta) => {
-      rawPackets.push({ chunk, meta });
-    },
-    error: (err) => {
-      encoderError = err instanceof Error ? err : new Error(String(err));
-    },
-  });
-
-  encoder.configure(audioConfig);
-
-  const blockFrames = 4096;
-  const totalFrames = normalized.length;
-  const channelArrays: Float32Array[] = [];
-  for (let ch = 0; ch < targetChannels; ch++) {
-    channelArrays.push(normalized.getChannelData(ch));
-  }
-
-  for (let offset = 0; offset < totalFrames; offset += blockFrames) {
-    if (signal?.aborted) {
-      encoder.close();
-      throw new DOMException("Aborted", "AbortError");
-    }
-    if (encoderError) {
-      encoder.close();
-      throw encoderError;
-    }
-
-    const count = Math.min(blockFrames, totalFrames - offset);
-    const planar = new Float32Array(count * targetChannels);
-    for (let ch = 0; ch < targetChannels; ch++) {
-      planar.set(
-        channelArrays[ch].subarray(offset, offset + count),
-        ch * count
-      );
-    }
-
-    const audioData = new AudioData({
-      format: "f32-planar",
-      sampleRate: targetRate,
-      numberOfFrames: count,
-      numberOfChannels: targetChannels,
-      timestamp: Math.round((offset / targetRate) * 1_000_000),
-      data: planar,
-    });
-
-    encoder.encode(audioData);
-    audioData.close();
-
-    if (encoder.encodeQueueSize > 32) {
-      await new Promise((r) => setTimeout(r, 4));
-    }
-  }
-
-  await encoder.flush();
-  encoder.close();
-  if (encoderError) throw encoderError;
-
-  const firstTs = rawPackets.length > 0 ? rawPackets[0].chunk.timestamp : 0;
-  let prevSafeTs = -1;
-  return rawPackets.map((pkt) => {
-    const shifted = Math.max(0, Math.round(pkt.chunk.timestamp - firstTs));
-    const safeTs = prevSafeTs >= 0 ? Math.max(prevSafeTs + 1000, shifted) : 0;
-    prevSafeTs = safeTs;
-    return {
-      chunk: pkt.chunk,
-      meta: pkt.meta,
-      normalizedTimestampUs: safeTs,
-    };
-  });
-}
-
-async function exportWithWebCodecs(
-  options: ExportVideoWithCaptionsOptions,
-  preferWebmOnly = false
-): Promise<ExportVideoWithCaptionsResult | null> {
-  const video = document.createElement("video") as VideoWithFrameCallback;
-  if (!video.requestVideoFrameCallback) {
-    return null;
-  }
-
-  video.preload = "auto";
-  video.playsInline = true;
-  video.muted = true;
-  if (options.isRemoteUrl) {
-    video.crossOrigin = "anonymous";
-  }
-
-  const detachVideoFromDom = attachHiddenVideoForActiveDecode(video);
-
-  let vfcId = 0;
-  let videoEncoder: VideoEncoder | null = null;
-  let localBlobUrl: string | null = null;
-
-  const cleanup = () => {
-    if (vfcId && video.cancelVideoFrameCallback) {
-      try {
-        video.cancelVideoFrameCallback(vfcId);
-      } catch {
-        // Ignore
-      }
-      vfcId = 0;
-    }
-    try {
-      video.pause();
-      video.removeAttribute("src");
-      video.load();
-    } catch {
-      // Ignore
-    }
-    detachVideoFromDom();
-    if (localBlobUrl) {
-      URL.revokeObjectURL(localBlobUrl);
-      localBlobUrl = null;
-    }
-    if (videoEncoder && videoEncoder.state !== "closed") {
-      try {
-        videoEncoder.close();
-      } catch {
-        // Ignore
-      }
+      ctx.fillText(line, width / 2, centerY);
+      cursorY += lh;
     }
   };
 
-  try {
-    // Load local RAM blob first so the export video element never shares or network-stalls
-    const mediaResolved = await resolveExportMediaBlob(options);
-    if (mediaResolved.blob) {
-      localBlobUrl = URL.createObjectURL(mediaResolved.blob);
-      video.src = localBlobUrl;
-    } else {
-      video.src = options.videoSrc;
-    }
-
-    const [{ width, height, durationSec }] = await Promise.all([
-      prepareVideoElementForExport(video, options.signal),
-      document.fonts?.ready.catch(() => undefined) ?? Promise.resolve(),
-    ]);
-
-    const bitrate = computeHighFidelityVideoBitrate(
-      width,
-      height,
-      durationSec,
-      mediaResolved.sourceBytes || options.sourceFileSizeBytes
+  if (mainLines.length) {
+    drawLines(
+      mainLines,
+      `600 ${baseSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`,
+      "#ffffff",
+      lineHeight
     );
-
-    const plan = await resolveWebCodecsPlan(
-      width,
-      height,
-      bitrate,
-      mediaResolved.audioBuffer,
-      preferWebmOnly
-    );
-    if (!plan) {
-      return null;
-    }
-
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) {
-      return null;
-    }
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-
-    const captionRenderer = createCachedCaptionRenderer(width, height, options);
-
-    const encodedAudioQueue =
-      mediaResolved.audioBuffer && plan.audioConfig
-        ? await encodeAudioBufferToQueue(
-            mediaResolved.audioBuffer,
-            plan.audioConfig,
-            options.signal
-          )
-        : [];
-    let audioCursor = 0;
-
-    let mp4Muxer: Mp4Muxer<Mp4ArrayBufferTarget> | null = null;
-    let mp4Target: Mp4ArrayBufferTarget | null = null;
-    let webmMuxer: WebmMuxer<WebmArrayBufferTarget> | null = null;
-    let webmTarget: WebmArrayBufferTarget | null = null;
-
-    if (plan.container === "mp4") {
-      mp4Target = new Mp4ArrayBufferTarget();
-      mp4Muxer = new Mp4Muxer({
-        target: mp4Target,
-        video: {
-          codec: "avc",
-          width,
-          height,
-        },
-        ...(plan.audioConfig && plan.muxerAudioCodec
-          ? {
-              audio: {
-                codec: plan.muxerAudioCodec === "opus" ? "opus" : "aac",
-                numberOfChannels: plan.audioConfig.numberOfChannels,
-                sampleRate: plan.audioConfig.sampleRate,
-              },
-            }
-          : {}),
-        fastStart: "in-memory",
-        firstTimestampBehavior: "offset",
-      });
-    } else {
-      webmTarget = new WebmArrayBufferTarget();
-      webmMuxer = new WebmMuxer({
-        target: webmTarget,
-        video: {
-          codec: plan.muxerVideoCodec === "V_VP8" ? "V_VP8" : "V_VP9",
-          width,
-          height,
-        },
-        ...(plan.audioConfig
-          ? {
-              audio: {
-                codec: "A_OPUS",
-                numberOfChannels: plan.audioConfig.numberOfChannels,
-                sampleRate: plan.audioConfig.sampleRate,
-              },
-            }
-          : {}),
-        firstTimestampBehavior: "offset",
-      });
-    }
-
-    const flushAudioUpToUs = (limitUs: number) => {
-      while (
-        audioCursor < encodedAudioQueue.length &&
-        encodedAudioQueue[audioCursor].normalizedTimestampUs <= limitUs
-      ) {
-        const pkt = encodedAudioQueue[audioCursor++];
-        if (mp4Muxer) {
-          mp4Muxer.addAudioChunk(
-            pkt.chunk,
-            pkt.meta,
-            pkt.normalizedTimestampUs
-          );
-        } else if (webmMuxer) {
-          webmMuxer.addAudioChunk(
-            pkt.chunk,
-            pkt.meta,
-            pkt.normalizedTimestampUs
-          );
-        }
-      }
-    };
-
-    let encoderFatalError: Error | null = null;
-    videoEncoder = new VideoEncoder({
-      output: (chunk, meta) => {
-        flushAudioUpToUs(chunk.timestamp);
-        if (mp4Muxer) {
-          mp4Muxer.addVideoChunk(chunk, meta);
-        } else if (webmMuxer) {
-          webmMuxer.addVideoChunk(chunk, meta);
-        }
-      },
-      error: (err) => {
-        encoderFatalError = err instanceof Error ? err : new Error(String(err));
-      },
-    });
-    videoEncoder.configure(plan.videoConfig);
-
-    let frameIndex = 0;
-    let lastPresentedFrames = -1;
-    let baseMediaTimeSec: number | null = null;
-    let lastMediaTimeSec = 0;
-    let lastTimestampUs = -1;
-    let lastKeyFrameUs = 0;
-    let estimatedFrameDurationUs = 33_333;
-    // Start slightly conservative on 1080p+ so zero initial frames drop before queue builds
-    let currentRate =
-      width * height > 1920 * 1080
-        ? 0.5
-        : width * height >= 1920 * 1080
-        ? 0.75
-        : 1.0;
-    let stableFramesSinceRateChange = 0;
-
-    video.playbackRate = currentRate;
-
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-
-      const finish = (err?: unknown) => {
-        if (settled) return;
-        settled = true;
-        options.signal?.removeEventListener("abort", onAbort);
-        video.removeEventListener("ended", onEnded);
-        video.removeEventListener("error", onError);
-        if (vfcId && video.cancelVideoFrameCallback) {
-          try {
-            video.cancelVideoFrameCallback(vfcId);
-          } catch {
-            // Ignore
-          }
-          vfcId = 0;
-        }
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      };
-
-      const onAbort = () => {
-        finish(new DOMException("Aborted", "AbortError"));
-      };
-
-      const onError = () => {
-        finish(new Error("EXPORT_VIDEO_PLAYBACK_FAILED"));
-      };
-
-      const encodeCanvasAtTime = (mediaTimeSec: number): number => {
-        if (!videoEncoder || settled) return 0;
-        if (encoderFatalError) {
-          finish(encoderFatalError);
-          return 0;
-        }
-
-        // Skip redundant near-duplicate frame timestamps (<2ms) to prevent invalid stts deltas
-        if (frameIndex > 0 && mediaTimeSec <= lastMediaTimeSec + 0.002) {
-          return 0;
-        }
-
-        const t0 = performance.now();
-        if (baseMediaTimeSec === null) {
-          baseMediaTimeSec = mediaTimeSec < 0.25 ? mediaTimeSec : 0;
-        }
-
-        ctx.drawImage(video, 0, 0, width, height);
-        captionRenderer.drawAtTime(ctx, mediaTimeSec);
-
-        const relUs = Math.max(
-          0,
-          Math.round((mediaTimeSec - baseMediaTimeSec) * 1_000_000)
-        );
-        const timestampUs =
-          frameIndex === 0 ? 0 : Math.max(lastTimestampUs + 4000, relUs);
-
-        if (frameIndex > 0) {
-          const deltaUs = timestampUs - lastTimestampUs;
-          if (deltaUs >= 12_000 && deltaUs <= 67_000) {
-            estimatedFrameDurationUs = Math.round(
-              estimatedFrameDurationUs * 0.7 + deltaUs * 0.3
-            );
-          }
-        }
-
-        const isKey =
-          frameIndex === 0 || timestampUs - lastKeyFrameUs >= 1_000_000;
-        if (isKey) {
-          lastKeyFrameUs = timestampUs;
-        }
-
-        const frame = new VideoFrame(canvas, {
-          timestamp: timestampUs,
-          duration: estimatedFrameDurationUs,
-        });
-        try {
-          videoEncoder.encode(frame, { keyFrame: isKey });
-        } finally {
-          frame.close();
-        }
-
-        lastMediaTimeSec = mediaTimeSec;
-        lastTimestampUs = timestampUs;
-        frameIndex += 1;
-
-        if (durationSec > 0 && options.onProgress) {
-          const pct = Math.min(
-            99,
-            Math.max(1, Math.round((mediaTimeSec / durationSec) * 100))
-          );
-          options.onProgress({
-            percent: pct,
-            currentSec: mediaTimeSec,
-            durationSec,
-          });
-        }
-
-        return performance.now() - t0;
-      };
-
-      const onEnded = () => {
-        const finalSec = durationSec || video.currentTime || lastMediaTimeSec;
-        if (frameIndex === 0 || finalSec > lastMediaTimeSec + 0.015) {
-          encodeCanvasAtTime(finalSec);
-        }
-        finish();
-      };
-
-      options.signal?.addEventListener("abort", onAbort, { once: true });
-      video.addEventListener("ended", onEnded, { once: true });
-      video.addEventListener("error", onError, { once: true });
-
-      const onFrame = (
-        _now: number,
-        metadata: VideoFrameCallbackMetadata
-      ) => {
-        if (settled || options.signal?.aborted) return;
-        if (encoderFatalError) {
-          finish(encoderFatalError);
-          return;
-        }
-
-        if (metadata.presentedFrames !== lastPresentedFrames) {
-          lastPresentedFrames = metadata.presentedFrames;
-          const workMs = encodeCanvasAtTime(metadata.mediaTime);
-
-          // Regulate playbackRate cleanly down to 0.125x when needed without EVER calling video.pause()
-          if (videoEncoder && !settled && !video.ended) {
-            const q = videoEncoder.encodeQueueSize;
-            stableFramesSinceRateChange += 1;
-
-            let desiredRate = currentRate;
-            if (q >= 18) {
-              desiredRate = 0.125;
-            } else if (q >= 10 || workMs > 26) {
-              desiredRate = Math.min(currentRate, 0.25);
-            } else if (q >= 6 || workMs > 16) {
-              desiredRate = Math.min(currentRate, 0.5);
-            } else if (q >= 3 || workMs > 11) {
-              desiredRate = Math.min(currentRate, 0.75);
-            } else if (
-              q <= 1 &&
-              workMs < 8 &&
-              stableFramesSinceRateChange >= 20 &&
-              currentRate < 1.0 &&
-              width * height <= 1920 * 1080
-            ) {
-              desiredRate = Math.min(1.0, currentRate + 0.25);
-            }
-
-            if (desiredRate !== currentRate) {
-              currentRate = desiredRate;
-              video.playbackRate = currentRate;
-              stableFramesSinceRateChange = 0;
-            }
-          }
-        }
-
-        if (!settled && !video.ended) {
-          vfcId = video.requestVideoFrameCallback!(onFrame);
-        }
-      };
-
-      encodeCanvasAtTime(video.currentTime || 0);
-      vfcId = video.requestVideoFrameCallback!(onFrame);
-      video.play().catch(finish);
-    });
-
-    if (options.signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    if (encoderFatalError) {
-      throw encoderFatalError;
-    }
-    if (frameIndex === 0) {
-      throw new Error("EXPORT_NO_FRAMES");
-    }
-
-    await videoEncoder.flush();
-    videoEncoder.close();
-
-    // Flush remaining audio clipped cleanly to the final video frame's end so playback never hangs on a still frame
-    const maxAudioEndUs = Math.max(
-      0,
-      lastTimestampUs + estimatedFrameDurationUs
-    );
-    flushAudioUpToUs(maxAudioEndUs);
-
-    options.onProgress?.({
-      percent: 100,
-      currentSec: durationSec,
-      durationSec,
-    });
-
-    if (mp4Muxer && mp4Target) {
-      mp4Muxer.finalize();
-      const blob = new Blob([mp4Target.buffer], { type: "video/mp4" });
-      return {
-        blob,
-        mimeType: "video/mp4",
-        extension: "mp4",
-        fileName: buildExportFileName(options.fileNameBase, "mp4"),
-        width,
-        height,
-      };
-    }
-
-    if (webmMuxer && webmTarget) {
-      webmMuxer.finalize();
-      const blob = new Blob([webmTarget.buffer], { type: plan.mimeType });
-      return {
-        blob,
-        mimeType: plan.mimeType,
-        extension: "webm",
-        fileName: buildExportFileName(options.fileNameBase, "webm"),
-        width,
-        height,
-      };
-    }
-
-    return null;
-  } finally {
-    cleanup();
   }
-}
-
-function pickSupportedRecorderFormat(): {
-  mimeType: string;
-  extension: "mp4" | "webm";
-} {
-  if (typeof MediaRecorder === "undefined") {
-    throw new Error("MEDIA_RECORDER_UNSUPPORTED");
+  if (mainLines.length && subLines.length) {
+    cursorY += 8;
   }
-
-  // Prefer mature WebM VP9/VP8 + Opus in MediaRecorder fallback because MediaRecorder MP4 often lacks proper seek tables
-  const candidates: Array<{ mimeType: string; extension: "mp4" | "webm" }> = [
-    { mimeType: "video/webm;codecs=vp9,opus", extension: "webm" },
-    { mimeType: "video/webm;codecs=vp8,opus", extension: "webm" },
-    { mimeType: "video/webm", extension: "webm" },
-    { mimeType: "video/mp4;codecs=avc1.64002A,mp4a.40.2", extension: "mp4" },
-    { mimeType: "video/mp4;codecs=h264,aac", extension: "mp4" },
-    { mimeType: "video/mp4", extension: "mp4" },
-  ];
-
-  for (const candidate of candidates) {
-    try {
-      if (MediaRecorder.isTypeSupported(candidate.mimeType)) {
-        return candidate;
-      }
-    } catch {
-      // Ignore probe error
-    }
-  }
-
-  return { mimeType: "", extension: "webm" };
-}
-
-async function exportWithMediaRecorderFallback(
-  options: ExportVideoWithCaptionsOptions
-): Promise<ExportVideoWithCaptionsResult> {
-  const format = pickSupportedRecorderFormat();
-
-  const video = document.createElement("video") as VideoWithFrameCallback;
-  video.preload = "auto";
-  video.playsInline = true;
-  if (options.isRemoteUrl) {
-    video.crossOrigin = "anonymous";
-  }
-
-  const detachVideoFromDom = attachHiddenVideoForActiveDecode(video);
-
-  let audioCtx: AudioContext | null = null;
-  let canvasStream: MediaStream | null = null;
-  let combinedStream: MediaStream | null = null;
-  let recorder: MediaRecorder | null = null;
-  let localBlobUrl: string | null = null;
-  let rafId = 0;
-  let vfcId = 0;
-
-  const cleanup = () => {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-    if (vfcId && video.cancelVideoFrameCallback) {
-      try {
-        video.cancelVideoFrameCallback(vfcId);
-      } catch {
-        // Ignore
-      }
-      vfcId = 0;
-    }
-    try {
-      video.pause();
-      video.removeAttribute("src");
-      video.load();
-    } catch {
-      // Ignore cleanup error
-    }
-    detachVideoFromDom();
-    if (localBlobUrl) {
-      URL.revokeObjectURL(localBlobUrl);
-      localBlobUrl = null;
-    }
-    if (canvasStream) {
-      canvasStream.getTracks().forEach((t) => t.stop());
-      canvasStream = null;
-    }
-    if (combinedStream) {
-      combinedStream.getTracks().forEach((t) => t.stop());
-      combinedStream = null;
-    }
-    if (audioCtx) {
-      audioCtx.close().catch(() => undefined);
-      audioCtx = null;
-    }
-  };
-
-  try {
-    if (options.sourceBlob) {
-      localBlobUrl = URL.createObjectURL(options.sourceBlob);
-      video.src = localBlobUrl;
-    } else {
-      video.src = options.videoSrc;
-    }
-
-    const [{ width, height, durationSec }] = await Promise.all([
-      prepareVideoElementForExport(video, options.signal),
-      document.fonts?.ready.catch(() => undefined) ?? Promise.resolve(),
-    ]);
-
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) {
-      throw new Error("CANVAS_UNSUPPORTED");
-    }
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-
-    const captionRenderer = createCachedCaptionRenderer(width, height, options);
-
-    canvasStream = canvas.captureStream(30);
-    const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
-
-    try {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext })
-          .webkitAudioContext;
-      if (AudioCtx) {
-        audioCtx = new AudioCtx();
-        const source = audioCtx.createMediaElementSource(video);
-        const dest = audioCtx.createMediaStreamDestination();
-        source.connect(dest);
-        if (audioCtx.state === "suspended") {
-          await audioCtx.resume();
-        }
-        const audioTracks = dest.stream.getAudioTracks();
-        for (const t of audioTracks) {
-          tracks.push(t);
-        }
-      }
-    } catch {
-      // Proceed with video-only export if audio capture fails
-    }
-
-    combinedStream = new MediaStream(tracks);
-    const recorderOptions: MediaRecorderOptions = {
-      videoBitsPerSecond: computeHighFidelityVideoBitrate(
-        width,
-        height,
-        durationSec,
-        options.sourceFileSizeBytes || options.sourceBlob?.size
-      ),
-      audioBitsPerSecond: 192_000,
-    };
-    if (format.mimeType) {
-      recorderOptions.mimeType = format.mimeType;
-    }
-
-    recorder = new MediaRecorder(combinedStream, recorderOptions);
-    const chunks: Blob[] = [];
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) {
-        chunks.push(e.data);
-      }
-    };
-
-    const resultPromise = new Promise<ExportVideoWithCaptionsResult>(
-      (resolve, reject) => {
-        if (!recorder) {
-          reject(new Error("MEDIA_RECORDER_UNSUPPORTED"));
-          return;
-        }
-
-        const abortHandler = () => {
-          if (recorder && recorder.state !== "inactive") {
-            try {
-              recorder.stop();
-            } catch {
-              // Ignore
-            }
-          }
-          reject(new DOMException("Aborted", "AbortError"));
-        };
-        options.signal?.addEventListener("abort", abortHandler, { once: true });
-
-        recorder.onerror = () => {
-          options.signal?.removeEventListener("abort", abortHandler);
-          reject(new Error("MEDIA_RECORDER_FAILED"));
-        };
-
-        recorder.onstop = () => {
-          options.signal?.removeEventListener("abort", abortHandler);
-          if (options.signal?.aborted) {
-            reject(new DOMException("Aborted", "AbortError"));
-            return;
-          }
-          const finalMime =
-            recorder?.mimeType || format.mimeType || "video/webm";
-          const ext: "mp4" | "webm" = finalMime.includes("mp4") ? "mp4" : "webm";
-
-          const blob = new Blob(chunks, { type: finalMime });
-          resolve({
-            blob,
-            mimeType: finalMime,
-            extension: ext,
-            fileName: buildExportFileName(options.fileNameBase, ext),
-            width,
-            height,
-          });
-        };
-      }
+  if (subLines.length) {
+    drawLines(
+      subLines,
+      `400 ${subSize}px "IBM Plex Sans Arabic", "Inter", sans-serif`,
+      "rgba(226, 232, 240, 0.92)",
+      subLineHeight
     );
-
-    video.muted = false;
-    video.volume = 1;
-
-    const paintFrame = () => {
-      if (options.signal?.aborted) return;
-      ctx.drawImage(video, 0, 0, width, height);
-      captionRenderer.drawAtTime(ctx, video.currentTime || 0);
-
-      if (durationSec > 0 && options.onProgress) {
-        const pct = Math.min(
-          99,
-          Math.max(1, Math.round(((video.currentTime || 0) / durationSec) * 100))
-        );
-        options.onProgress({
-          percent: pct,
-          currentSec: video.currentTime || 0,
-          durationSec,
-        });
-      }
-    };
-
-    const scheduleNextFrame = () => {
-      if (options.signal?.aborted || video.ended || video.paused) return;
-      if (video.requestVideoFrameCallback) {
-        vfcId = video.requestVideoFrameCallback(() => {
-          paintFrame();
-          scheduleNextFrame();
-        });
-      } else {
-        rafId = requestAnimationFrame(() => {
-          paintFrame();
-          scheduleNextFrame();
-        });
-      }
-    };
-
-    video.addEventListener(
-      "ended",
-      () => {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        if (vfcId && video.cancelVideoFrameCallback) {
-          try {
-            video.cancelVideoFrameCallback(vfcId);
-          } catch {
-            // Ignore
-          }
-          vfcId = 0;
-        }
-        ctx.drawImage(video, 0, 0, width, height);
-        captionRenderer.drawAtTime(ctx, durationSec || video.currentTime || 0);
-        options.onProgress?.({
-          percent: 100,
-          currentSec: durationSec,
-          durationSec,
-        });
-        if (recorder && recorder.state !== "inactive") {
-          recorder.stop();
-        }
-      },
-      { once: true }
-    );
-
-    // Pre-paint crisp frame 0 BEFORE starting recorder so start frames are never blank
-    paintFrame();
-    recorder.start(250);
-    await video.play();
-    scheduleNextFrame();
-
-    return await resultPromise;
-  } finally {
-    cleanup();
   }
 }
 
 export async function exportVideoWithBurnedCaptions(
-  options: ExportVideoWithCaptionsOptions
-): Promise<ExportVideoWithCaptionsResult> {
-  if (options.signal?.aborted) {
-    throw new DOMException("Aborted", "AbortError");
+  options: VideoExportOptions
+): Promise<{ blob: Blob; extension: "mp4" | "webm" }> {
+  const { videoUrl, segments, style, onProgress, signal } = options;
+
+  const video = document.createElement("video");
+  video.crossOrigin = "anonymous";
+  video.src = videoUrl;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.muted = false;
+
+  await new Promise<void>((resolve, reject) => {
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error("Could not load video for export. Try using a local video file."));
+    };
+    const cleanup = () => {
+      video.removeEventListener("loadedmetadata", onReady);
+      video.removeEventListener("error", onError);
+    };
+    video.addEventListener("loadedmetadata", onReady);
+    video.addEventListener("error", onError);
+  });
+
+  const width = video.videoWidth || 1280;
+  const height = video.videoHeight || 720;
+  const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas rendering is unavailable.");
+
+  const canvasStream = canvas.captureStream(30);
+  const captureMethod = (video as unknown as { captureStream?: () => MediaStream; mozCaptureStream?: () => MediaStream });
+  const mediaStream = captureMethod.captureStream?.() || captureMethod.mozCaptureStream?.();
+
+  const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+  if (mediaStream) {
+    tracks.push(...mediaStream.getAudioTracks());
+  }
+  const combinedStream = new MediaStream(tracks);
+
+  const candidates = [
+    { mime: "video/mp4;codecs=avc1.42E01E,mp4a.40.2", ext: "mp4" as const },
+    { mime: "video/mp4", ext: "mp4" as const },
+    { mime: "video/webm;codecs=vp9,opus", ext: "webm" as const },
+    { mime: "video/webm;codecs=vp8,opus", ext: "webm" as const },
+    { mime: "video/webm", ext: "webm" as const },
+  ];
+
+  const selected = candidates.find((c) => MediaRecorder.isTypeSupported(c.mime)) || {
+    mime: "",
+    ext: "webm" as const,
+  };
+
+  const recorder = new MediaRecorder(
+    combinedStream,
+    selected.mime ? { mimeType: selected.mime, videoBitsPerSecond: 3_500_000 } : undefined
+  );
+  const chunks: BlobPart[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const stopPromise = new Promise<Blob>((resolve, reject) => {
+    recorder.onstop = () => {
+      resolve(new Blob(chunks, { type: selected.mime || "video/webm" }));
+    };
+    recorder.onerror = () => reject(new Error("Video encoding failed."));
+  });
+
+  let rafId = 0;
+  let cancelled = false;
+
+  const abortHandler = () => {
+    cancelled = true;
+    video.pause();
+    if (recorder.state !== "inactive") recorder.stop();
+  };
+  signal?.addEventListener("abort", abortHandler, { once: true });
+
+  const renderFrame = () => {
+    if (cancelled) return;
+    ctx.drawImage(video, 0, 0, width, height);
+    const now = video.currentTime;
+    const active = segments.find((seg) => {
+      const win = getShiftedCueWindow(seg, style.syncOffsetSec, duration);
+      return now >= win.startSec && now <= win.endSec;
+    });
+    if (active) {
+      drawCaptionOverlay(ctx, width, height, active, style);
+    }
+    onProgress?.(Math.min(99, Math.round((now / duration) * 100)));
+    if (!video.ended && !video.paused) {
+      rafId = requestAnimationFrame(renderFrame);
+    }
+  };
+
+  video.currentTime = 0;
+  recorder.start(250);
+  await video.play();
+  renderFrame();
+
+  await new Promise<void>((resolve) => {
+    video.onended = () => resolve();
+    if (cancelled) resolve();
+  });
+
+  cancelAnimationFrame(rafId);
+  // Paint final frame once
+  ctx.drawImage(video, 0, 0, width, height);
+  if (recorder.state !== "inactive") recorder.stop();
+  signal?.removeEventListener("abort", abortHandler);
+
+  const blob = await stopPromise;
+  combinedStream.getTracks().forEach((t) => t.stop());
+  canvasStream.getTracks().forEach((t) => t.stop());
+  video.removeAttribute("src");
+  video.load();
+
+  if (cancelled) {
+    throw new Error("Export cancelled.");
   }
 
-  try {
-    const webCodecsResult = await exportWithWebCodecs(options, false);
-    if (webCodecsResult) {
-      return webCodecsResult;
-    }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      throw err;
-    }
-    // Retry with WebCodecs WebM (VP8/VP9 + Opus) before falling back to MediaRecorder
-    try {
-      const webmResult = await exportWithWebCodecs(options, true);
-      if (webmResult) {
-        return webmResult;
-      }
-    } catch (webmErr) {
-      if (webmErr instanceof DOMException && webmErr.name === "AbortError") {
-        throw webmErr;
-      }
-    }
-  }
-
-  return await exportWithMediaRecorderFallback(options);
+  onProgress?.(100);
+  return { blob, extension: selected.ext };
 }

@@ -1,701 +1,464 @@
-import { useState, type MutableRefObject, type RefObject } from "react";
+import React, { useMemo, useState } from "react";
 import {
-  Captions,
   Check,
   Copy,
   Download,
-  FileUp,
+  FileDown,
   Loader2,
+  Mic,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
   Trash2,
-  Wrench,
   X,
 } from "lucide-react";
-import type { VideoTranslatedSegment } from "../../services/geminiService";
+import type { UiLang } from "../../data/studioPresets";
 import {
   detectTextDirection,
   formatVideoClock,
-  type SmartTrackingState,
-  type TimelineDiagnosticsResult,
+  type TimelineDiagnostics,
+  type TimelineSegmentLike,
 } from "../../utils/videoLiveAudio";
 
 interface TranscriptPanelProps {
-  segments: VideoTranslatedSegment[];
-  filteredSegments: VideoTranslatedSegment[];
-  activeSegment: VideoTranslatedSegment | null;
-  smartTracking: SmartTrackingState;
-  timelineDiagnostics: TimelineDiagnosticsResult;
+  uiLang: UiLang;
+  segments: TimelineSegmentLike[];
+  diagnostics: TimelineDiagnostics;
+  activeSegmentId: string | null;
   currentTimeSec: number;
-  autoFollow: boolean;
-  transcriptSearch: string;
-  transcriptFilter: "all" | "review";
-  isImportedSubtitles: boolean;
-  importedSubtitleFileName: string;
-  detectedSourceLanguage: string;
-  targetPromptLabel: string;
-  isRtlTarget: boolean;
-  isRetranslating: boolean;
-  copiedTranscript: boolean;
-  activeVideoSrc: string | null;
-  hasCorsIssue: boolean;
-  isRepairingTimeline: boolean;
-  isAnalyzingAccurate: boolean;
-  repairingSegmentId: string | null;
+  importedFileName: string;
   isExportingVideo: boolean;
-  editingSegmentId: string | null;
-  editingDraftText: string;
-  editingStartSec: number;
-  editingEndSec: number;
-  labels: {
-    transcriptTitle: string;
-    transcriptHint: string;
-    transcriptEmpty: string;
-    noSearchMatch: string;
-    jumpActiveBtn: string;
-    autoFollowBtn: string;
-    importSrtBtn: string;
-    addCueBtn: string;
-    addCuePlaceholder: string;
-    retranslateBtn: string;
-    copyBtn: string;
-    copied: string;
-    downloadTxtBtn: string;
-    downloadSrtBtn: string;
-    clearBtn: string;
-    searchPlaceholder: string;
-    clearSearchBtn: string;
-    filterAllBtn: string;
-    filterReviewBtn: string;
-    importedBadge: string;
-    importedResumeAiBtn: string;
-    needsReviewLabel: string;
-    repairSegmentBtn: string;
-    editSegmentBtn: string;
-    deleteSegmentBtn: string;
-    timingStartLabel: string;
-    timingEndLabel: string;
-    alignNowBtn: string;
-    saveSegmentBtn: string;
-    cancelEditBtn: string;
-    segmentsCountLabel: string;
-    exportingBtn: string;
-    downloadVideoBtn: string;
-    sendToStudioBtn: string;
-  };
-  transcriptContainerRef: RefObject<HTMLDivElement | null>;
-  segmentRowRefs: MutableRefObject<Record<string, HTMLDivElement | null>>;
-  activeRowProgressBarRef: RefObject<HTMLDivElement | null>;
-  activeRowPctRef: RefObject<HTMLSpanElement | null>;
-  formatSegmentCaption: (seg: VideoTranslatedSegment | null) => string;
-  canShowOriginalForSegment: (seg: VideoTranslatedSegment | null) => boolean;
-  onScrollToActive: (segId: string) => void;
-  onToggleAutoFollow: () => void;
-  onPickSubtitleFile: () => void;
+  isRetranslating: boolean;
+  hasVideo: boolean;
+  onJumpToSegment: (seg: TimelineSegmentLike) => void;
+  onUpdateSegment: (id: string, patch: Partial<TimelineSegmentLike>) => void;
+  onDeleteSegment: (id: string) => void;
+  onAddCueAtPlayhead: (translatedText: string, originalText: string, durationSec: number) => void;
+  onRepairSingleSegment: (seg: TimelineSegmentLike) => void;
   onRetranslateAll: () => void;
-  onCopyAll: () => void;
-  onDownloadTxt: () => void;
-  onDownloadSrt: () => void;
-  onClearAll: () => void;
-  onSearchChange: (val: string) => void;
-  onFilterChange: (val: "all" | "review") => void;
-  onResumeAiFromImported: () => void;
-  onJumpToSegment: (seg: VideoTranslatedSegment) => void;
-  onRepairSingleSegment: (seg: VideoTranslatedSegment) => void;
-  onStartEditSegment: (seg: VideoTranslatedSegment) => void;
-  onEditingDraftChange: (val: string) => void;
-  onEditingStartChange: (updater: (prev: number) => number) => void;
-  onEditingEndChange: (updater: (prev: number) => number) => void;
-  onAlignEditingToPlayhead: () => void;
-  onSaveEditSegment: (segId: string) => void;
-  onCancelEditSegment: () => void;
-  onDeleteSegment: (segId: string) => void;
-  onAddManualSegment: (text: string, startSec: number, endSec: number) => void;
+  onExportTxt: () => void;
+  onExportSrt: () => void;
+  onExportVtt: () => void;
   onExportVideo: () => void;
-  onSendToStudio: () => void;
+  onDubInStudio: () => void;
+  onClearAll: () => void;
 }
 
-export function TranscriptPanel({
+export const TranscriptPanel: React.FC<TranscriptPanelProps> = ({
+  uiLang,
   segments,
-  filteredSegments,
-  activeSegment,
-  smartTracking,
-  timelineDiagnostics,
+  diagnostics,
+  activeSegmentId,
   currentTimeSec,
-  autoFollow,
-  transcriptSearch,
-  transcriptFilter,
-  isImportedSubtitles,
-  importedSubtitleFileName,
-  detectedSourceLanguage,
-  targetPromptLabel,
-  isRtlTarget,
-  isRetranslating,
-  copiedTranscript,
-  activeVideoSrc,
-  hasCorsIssue,
-  isRepairingTimeline,
-  isAnalyzingAccurate,
-  repairingSegmentId,
+  importedFileName,
   isExportingVideo,
-  editingSegmentId,
-  editingDraftText,
-  editingStartSec,
-  editingEndSec,
-  labels,
-  transcriptContainerRef,
-  segmentRowRefs,
-  activeRowProgressBarRef,
-  activeRowPctRef,
-  formatSegmentCaption,
-  canShowOriginalForSegment,
-  onScrollToActive,
-  onToggleAutoFollow,
-  onPickSubtitleFile,
-  onRetranslateAll,
-  onCopyAll,
-  onDownloadTxt,
-  onDownloadSrt,
-  onClearAll,
-  onSearchChange,
-  onFilterChange,
-  onResumeAiFromImported,
+  isRetranslating,
+  hasVideo,
   onJumpToSegment,
-  onRepairSingleSegment,
-  onStartEditSegment,
-  onEditingDraftChange,
-  onEditingStartChange,
-  onEditingEndChange,
-  onAlignEditingToPlayhead,
-  onSaveEditSegment,
-  onCancelEditSegment,
+  onUpdateSegment,
   onDeleteSegment,
-  onAddManualSegment,
+  onAddCueAtPlayhead,
+  onRepairSingleSegment,
+  onRetranslateAll,
+  onExportTxt,
+  onExportSrt,
+  onExportVtt,
   onExportVideo,
-  onSendToStudio,
-}: TranscriptPanelProps) {
-  const [isAddingCue, setIsAddingCue] = useState(false);
-  const [newCueText, setNewCueText] = useState("");
-  const [newCueStartSec, setNewCueStartSec] = useState(0);
+  onDubInStudio,
+  onClearAll,
+}) => {
+  const isAr = uiLang === "ar";
+  const [searchQuery, setSearchQuery] = useState("");
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [filterMode, setFilterMode] = useState<"all" | "review">("all");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftTrans, setDraftTrans] = useState("");
+  const [draftOrig, setDraftOrig] = useState("");
+  const [draftStart, setDraftStart] = useState("0");
+  const [draftEnd, setDraftEnd] = useState("0");
+  const [showAddComposer, setShowAddComposer] = useState(false);
+  const [newCueTrans, setNewCueTrans] = useState("");
+  const [newCueOrig, setNewCueOrig] = useState("");
+  const [newCueDur, setNewCueDur] = useState("3.5");
 
-  const handleOpenAddCue = () => {
-    setNewCueStartSec(Number(Math.max(0, currentTimeSec).toFixed(2)));
-    setNewCueText("");
-    setIsAddingCue(true);
+  const reviewSet = useMemo(
+    () => new Set(diagnostics.reviewSegmentIds),
+    [diagnostics.reviewSegmentIds]
+  );
+
+  const filteredSegments = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return segments.filter((seg) => {
+      if (filterMode === "review" && !reviewSet.has(seg.id)) return false;
+      if (!q) return true;
+      return (
+        seg.translatedText.toLowerCase().includes(q) ||
+        seg.originalText.toLowerCase().includes(q)
+      );
+    });
+  }, [segments, searchQuery, filterMode, reviewSet]);
+
+  const startEdit = (seg: TimelineSegmentLike) => {
+    setEditingId(seg.id);
+    setDraftTrans(seg.translatedText);
+    setDraftOrig(seg.originalText);
+    setDraftStart(seg.startSec.toFixed(3));
+    setDraftEnd(seg.endSec.toFixed(3));
   };
 
-  const handleSubmitNewCue = () => {
-    const trimmed = newCueText.trim();
-    if (!trimmed) {
-      setIsAddingCue(false);
-      return;
-    }
-    const start = Number(Math.max(0, newCueStartSec).toFixed(2));
-    const end = Number((start + 2.5).toFixed(2));
-    onAddManualSegment(trimmed, start, end);
-    setNewCueText("");
-    setIsAddingCue(false);
+  const commitEdit = () => {
+    if (!editingId) return;
+    const s = Math.max(0, Number(draftStart) || 0);
+    const e = Math.max(s + 0.1, Number(draftEnd) || s + 1.5);
+    onUpdateSegment(editingId, {
+      translatedText: draftTrans,
+      originalText: draftOrig,
+      startSec: Number(s.toFixed(3)),
+      endSec: Number(e.toFixed(3)),
+    });
+    setEditingId(null);
   };
+
+  const handleAddCue = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCueTrans.trim() && !newCueOrig.trim()) return;
+    const dur = Math.max(0.5, Number(newCueDur) || 3.5);
+    onAddCueAtPlayhead(newCueTrans.trim(), newCueOrig.trim(), dur);
+    setNewCueTrans("");
+    setNewCueOrig("");
+    setShowAddComposer(false);
+  };
+
+  const hasImported = segments.some((s) => s.isImported);
 
   return (
-    <div className="lg:col-span-5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-xl flex flex-col overflow-hidden min-h-[360px] max-h-[650px]">
-      {/* Panel Header */}
-      <div className="px-4 py-3.5 border-b border-slate-200 dark:border-zinc-800 flex flex-col gap-2.5">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-zinc-100">
-              {labels.transcriptTitle}
-            </h3>
-            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-              {labels.transcriptHint}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {activeSegment && (
-              <button
-                type="button"
-                onClick={() => onScrollToActive(activeSegment.id)}
-                title={labels.jumpActiveBtn}
-                className="px-2 py-1 text-[11px] font-medium text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/50 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {labels.jumpActiveBtn}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onToggleAutoFollow}
-              className={`px-2 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                autoFollow
-                  ? "bg-teal-50 dark:bg-emerald-950/60 text-teal-800 dark:text-emerald-300 border-teal-200 dark:border-emerald-800"
-                  : "bg-slate-50 dark:bg-zinc-950 text-slate-600 dark:text-zinc-400 border-slate-200 dark:border-zinc-800"
-              }`}
-            >
-              {labels.autoFollowBtn}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleOpenAddCue}
-              title={labels.addCueBtn}
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-3 h-3" />
-              <span>{labels.addCueBtn}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onPickSubtitleFile}
-              title={labels.importSrtBtn}
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FileUp className="w-3 h-3" />
-              <span>{labels.importSrtBtn}</span>
-            </button>
-
-            {segments.length > 0 && (
-              <>
-                {!isImportedSubtitles && (
-                  <button
-                    type="button"
-                    onClick={onRetranslateAll}
-                    disabled={isRetranslating}
-                    title={labels.retranslateBtn}
-                    aria-label={labels.retranslateBtn}
-                    className="p-1.5 text-slate-600 dark:text-zinc-300 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 disabled:opacity-50 rounded-md transition-colors cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isRetranslating ? "animate-spin" : ""}`} />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={onCopyAll}
-                  title={labels.copyBtn}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {copiedTranscript ? (
-                    <Check className="w-3 h-3 text-teal-700 dark:text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
-                  )}
-                  <span>{copiedTranscript ? labels.copied : labels.copyBtn}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onDownloadTxt}
-                  title={labels.downloadTxtBtn}
-                  className="px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-zinc-200 bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  TXT
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onDownloadSrt}
-                  title={labels.downloadSrtBtn}
-                  className="px-2 py-1 text-[11px] font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  SRT
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onClearAll}
-                  title={labels.clearBtn}
-                  aria-label={labels.clearBtn}
-                  className="p-1.5 text-slate-500 dark:text-zinc-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-md transition-colors cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </>
-            )}
-          </div>
+    <div className="flex h-full min-h-[460px] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2.5 dark:border-slate-800">
+        <div className="flex items-center gap-1.5 text-xs">
+          <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+            {isAr ? "قائمة الترجمات" : "Transcript cues"}
+          </h3>
+          <span className="text-slate-400">·</span>
+          <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            {segments.length}
+          </span>
         </div>
 
-        {/* Inline Add-Cue Composer */}
-        {isAddingCue && (
-          <div className="p-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-zinc-400">
-              <span className="font-mono tabular-nums font-semibold">
-                {formatVideoClock(newCueStartSec)} – {formatVideoClock(newCueStartSec + 2.5)}
-              </span>
-              <button
-                type="button"
-                onClick={() => setIsAddingCue(false)}
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                autoFocus
-                dir={isRtlTarget ? "rtl" : "auto"}
-                value={newCueText}
-                onChange={(e) => setNewCueText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleSubmitNewCue();
-                  } else if (e.key === "Escape") {
-                    setIsAddingCue(false);
-                  }
-                }}
-                placeholder={labels.addCuePlaceholder}
-                className="flex-1 px-2.5 py-1.5 text-xs bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100"
-              />
-              <button
-                type="button"
-                onClick={handleSubmitNewCue}
-                className="px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {labels.saveSegmentBtn}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Search & Filter Row */}
-        {(segments.length > 2 || timelineDiagnostics.reviewCount > 0) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {segments.length > 2 && (
-              <div className="relative flex-1 min-w-[160px]">
-                <Search className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={transcriptSearch}
-                  onChange={(e) => onSearchChange(e.target.value)}
-                  placeholder={labels.searchPlaceholder}
-                  className="w-full ps-8 pe-8 py-1.5 text-xs bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-700/30 dark:focus:ring-emerald-500/30 text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500"
-                />
-                {transcriptSearch && (
-                  <button
-                    type="button"
-                    onClick={() => onSearchChange("")}
-                    aria-label={labels.clearSearchBtn}
-                    title={labels.clearSearchBtn}
-                    className="absolute end-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-200 rounded cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            )}
-
-            {timelineDiagnostics.reviewCount > 0 && (
-              <div className="inline-flex items-center bg-slate-100 dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg p-0.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onFilterChange("all")}
-                  className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    transcriptFilter === "all"
-                      ? "bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs"
-                      : "text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200"
-                  }`}
-                >
-                  {labels.filterAllBtn}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onFilterChange("review")}
-                  className={`px-2 py-1 text-[11px] font-semibold tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    transcriptFilter === "review"
-                      ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 shadow-xs"
-                      : "text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-200"
-                  }`}
-                >
-                  {labels.filterReviewBtn} ({timelineDiagnostics.reviewCount})
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Imported Subtitle Verbatim Status */}
-        {isImportedSubtitles && (
-          <div className="pt-2 border-t border-slate-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className="text-teal-800 dark:text-emerald-300 font-medium truncate max-w-[260px]">
-              {importedSubtitleFileName
-                ? `${importedSubtitleFileName} · ${labels.importedBadge}`
-                : labels.importedBadge}
-            </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setShowAddComposer((v) => !v)}
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            <Plus className="h-3 w-3" />
+            <span>{isAr ? "إضافة سطر" : "Add cue"}</span>
+          </button>
+          {segments.length > 0 && (
             <button
               type="button"
-              onClick={onResumeAiFromImported}
-              className="px-2 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={async () => {
+                const full = segments
+                  .map((s) => s.translatedText || s.originalText)
+                  .filter(Boolean)
+                  .join("\n");
+                await navigator.clipboard.writeText(full).catch(() => undefined);
+                setCopiedAll(true);
+                setTimeout(() => setCopiedAll(false), 1600);
+              }}
+              title={isAr ? "نسخ النص الكامل" : "Copy full transcript"}
+              className="rounded-md p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
             >
-              {labels.importedResumeAiBtn}
+              {copiedAll ? (
+                <Check className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </button>
-          </div>
-        )}
+          )}
+          {segments.length > 0 && !hasImported && (
+            <button
+              type="button"
+              disabled={isRetranslating}
+              onClick={onRetranslateAll}
+              title={isAr ? "إعادة ترجمة الكل" : "Retranslate all"}
+              className="rounded-md p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRetranslating ? "animate-spin" : ""}`} />
+            </button>
+          )}
+          {segments.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearAll}
+              title={isAr ? "مسح الكل" : "Clear all"}
+              className="rounded-md p-1.5 text-slate-500 transition hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Scrollable Segment List */}
-      <div
-        ref={transcriptContainerRef}
-        className="relative flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-zinc-800/80"
-      >
-        {segments.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-center px-6 py-12 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-            <Captions className="w-8 h-8 text-slate-300 dark:text-zinc-700 mb-2.5" />
-            <p>{labels.transcriptEmpty}</p>
+      {/* Add-cue-at-playhead composer */}
+      {showAddComposer && (
+        <form
+          onSubmit={handleAddCue}
+          className="space-y-2 border-b border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+        >
+          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span>
+              {isAr ? "إضافة جملة عند الموضع الحالي" : "Add cue at playhead"}{" "}
+              <span className="font-mono tabular-nums text-teal-600 dark:text-teal-400">
+                {formatVideoClock(currentTimeSec, true)}
+              </span>
+            </span>
+            <button type="button" onClick={() => setShowAddComposer(false)} className="hover:text-slate-900 dark:hover:text-white">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-        ) : filteredSegments.length === 0 ? (
-          <div className="h-full flex items-center justify-center text-center px-6 py-12 text-xs text-slate-500 dark:text-zinc-400">
-            {labels.noSearchMatch}
+          <textarea
+            value={newCueTrans}
+            onChange={(e) => setNewCueTrans(e.target.value)}
+            rows={2}
+            dir="auto"
+            placeholder={isAr ? "نص الترجمة..." : "Translated text..."}
+            className="w-full resize-none rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-teal-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          />
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={newCueOrig}
+              onChange={(e) => setNewCueOrig(e.target.value)}
+              dir="auto"
+              placeholder={isAr ? "النص الأصلي (اختياري)" : "Original text (optional)"}
+              className="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 outline-none focus:border-teal-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <input
+              type="number"
+              min="0.5"
+              max="30"
+              step="0.5"
+              value={newCueDur}
+              onChange={(e) => setNewCueDur(e.target.value)}
+              className="w-16 rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs tabular-nums text-slate-900 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <button
+              type="submit"
+              className="shrink-0 rounded-md bg-teal-600 px-3 py-1 text-xs font-medium text-white hover:bg-teal-500 dark:bg-teal-500 dark:text-slate-950"
+            >
+              {isAr ? "إضافة" : "Add"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search & filter row */}
+      <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+        <div className="relative min-w-0 flex-1">
+          <Search className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400 ltr:left-2.5 rtl:right-2.5" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={isAr ? "بحث في الترجمات..." : "Search cues..."}
+            className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 text-xs text-slate-900 outline-none focus:border-teal-500 ltr:pl-8 ltr:pr-2 rtl:pl-2 rtl:pr-8 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+        </div>
+        <div className="flex shrink-0 items-center rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-950">
+          <button
+            type="button"
+            onClick={() => setFilterMode("all")}
+            className={`rounded px-2 py-1 font-medium transition ${
+              filterMode === "all"
+                ? "bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white"
+                : "text-slate-500 dark:text-slate-400"
+            }`}
+          >
+            {isAr ? "الكل" : "All"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode("review")}
+            className={`rounded px-2 py-1 font-medium transition ${
+              filterMode === "review"
+                ? "bg-white text-rose-600 shadow-sm dark:bg-slate-800 dark:text-rose-400"
+                : "text-slate-500 dark:text-slate-400"
+            }`}
+          >
+            {isAr ? "مراجعة" : "Review"}
+            {diagnostics.reviewSegmentIds.length > 0 && (
+              <span className="ms-1 font-mono tabular-nums">({diagnostics.reviewSegmentIds.length})</span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Imported verbatim notice */}
+      {hasImported && (
+        <div className="border-b border-sky-200/80 bg-sky-50/70 px-3.5 py-2 text-[11px] text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/30 dark:text-sky-300">
+          {isAr
+            ? `تم استيراد ${importedFileName ? `"${importedFileName}"` : "ملف الترجمة"} كما هو تماماً دون أي تعديل تلقائي.`
+            : `Imported ${importedFileName ? `"${importedFileName}"` : "subtitle file"} verbatim without automatic changes.`}
+        </div>
+      )}
+
+      {/* Cue list */}
+      <div className="min-h-0 flex-1 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800/80">
+        {filteredSegments.length === 0 ? (
+          <div className="flex h-full min-h-[220px] flex-col items-center justify-center px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            {segments.length === 0
+              ? isAr
+                ? "لا توجد ترجمات بعد. ابدأ الترجمة المباشرة، التحليل عالي الدقة، أو استورد ملف ترجمة."
+                : "No cues yet. Start live translation, run high-accuracy analysis, or import a subtitle file."
+              : isAr
+              ? "لا توجد نتائج مطابقة للبحث أو التصفية."
+              : "No cues match your current search or filter."}
           </div>
         ) : (
           filteredSegments.map((seg) => {
-            const isActive = activeSegment?.id === seg.id;
-            const isEditing = editingSegmentId === seg.id;
-            const rowNeedsReview = timelineDiagnostics.reviewById.has(seg.id);
-            const rowText = formatSegmentCaption(seg);
-            const rowDir = detectTextDirection(
-              rowText,
-              isImportedSubtitles ? "" : targetPromptLabel
-            );
-            const rowOrigDir = detectTextDirection(
-              seg.originalText,
-              detectedSourceLanguage
-            );
+            const isActive = seg.id === activeSegmentId;
+            const needsReview = reviewSet.has(seg.id);
+            const isEditing = editingId === seg.id;
 
             return (
               <div
                 key={seg.id}
-                ref={(el) => {
-                  segmentRowRefs.current[seg.id] = el;
-                }}
-                className={`group/row w-full px-4 py-3 text-start transition-colors ${
+                className={`group px-3.5 py-2.5 transition-colors ${
                   isActive
-                    ? "bg-teal-50/90 dark:bg-emerald-950/50"
-                    : rowNeedsReview
-                    ? "bg-amber-50/55 dark:bg-amber-950/20 hover:bg-amber-50/90 dark:hover:bg-amber-950/35"
-                    : "hover:bg-slate-50 dark:hover:bg-zinc-800/45"
+                    ? "bg-teal-50/80 dark:bg-teal-950/30"
+                    : "hover:bg-slate-50 dark:hover:bg-slate-800/40"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onJumpToSegment(seg)}
-                      className={`font-mono text-[11px] font-semibold tabular-nums cursor-pointer ${
-                        isActive
-                          ? "text-teal-800 dark:text-emerald-300"
-                          : "text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200"
-                      }`}
-                    >
-                      {formatVideoClock(seg.startSec)} – {formatVideoClock(seg.endSec)}
-                    </button>
-                    {rowNeedsReview && (
-                      <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                        · {labels.needsReviewLabel}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {isActive && (
-                      <span
-                        ref={activeRowPctRef}
-                        className="font-mono text-[10px] font-semibold tabular-nums text-teal-700 dark:text-emerald-400"
-                      >
-                        {smartTracking.progressPct}%
-                      </span>
-                    )}
-                    {!isImportedSubtitles && (
+                {isEditing ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0"
+                        value={draftStart}
+                        onChange={(e) => setDraftStart(e.target.value)}
+                        className="w-24 rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      <span className="text-xs text-slate-400">→</span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0"
+                        value={draftEnd}
+                        onChange={(e) => setDraftEnd(e.target.value)}
+                        className="w-24 rounded border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] tabular-nums text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <textarea
+                      value={draftTrans}
+                      onChange={(e) => setDraftTrans(e.target.value)}
+                      rows={2}
+                      dir="auto"
+                      className="w-full resize-none rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-teal-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={draftOrig}
+                      onChange={(e) => setDraftOrig(e.target.value)}
+                      dir="auto"
+                      placeholder={isAr ? "النص الأصلي" : "Original text"}
+                      className="w-full rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 outline-none focus:border-teal-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+                    />
+                    <div className="flex justify-end gap-1.5">
                       <button
                         type="button"
-                        onClick={() => onRepairSingleSegment(seg)}
-                        disabled={
-                          !activeVideoSrc ||
-                          isRepairingTimeline ||
-                          isAnalyzingAccurate ||
-                          Boolean(repairingSegmentId) ||
-                          hasCorsIssue
-                        }
-                        title={labels.repairSegmentBtn}
-                        aria-label={labels.repairSegmentBtn}
-                        className={`p-1 rounded transition-colors disabled:opacity-40 cursor-pointer ${
-                          rowNeedsReview
-                            ? "text-amber-600 dark:text-amber-400 hover:text-amber-800 dark:hover:text-amber-200 opacity-100"
-                            : "text-slate-400 dark:text-zinc-500 hover:text-teal-700 dark:hover:text-emerald-400 opacity-80 group-hover/row:opacity-100"
-                        }`}
+                        onClick={() => setEditingId(null)}
+                        className="rounded px-2.5 py-1 text-[11px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                       >
-                        {repairingSegmentId === seg.id ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Wrench className="w-3 h-3" />
-                        )}
+                        {isAr ? "إلغاء" : "Cancel"}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onStartEditSegment(seg)}
-                      title={labels.editSegmentBtn}
-                      aria-label={labels.editSegmentBtn}
-                      className="p-1 text-slate-400 dark:text-zinc-500 hover:text-teal-700 dark:hover:text-emerald-400 rounded transition-colors opacity-80 group-hover/row:opacity-100 cursor-pointer"
-                    >
-                      <Pencil className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteSegment(seg.id)}
-                      title={labels.deleteSegmentBtn}
-                      aria-label={labels.deleteSegmentBtn}
-                      className="p-1 text-slate-400 dark:text-zinc-500 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors opacity-80 group-hover/row:opacity-100 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {isEditing ? (
-                  <div className="flex flex-col gap-2 mt-1">
-                    <textarea
-                      rows={2}
-                      dir={rowDir}
-                      value={editingDraftText}
-                      onChange={(e) => onEditingDraftChange(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          onSaveEditSegment(seg.id);
-                        } else if (e.key === "Escape") {
-                          onCancelEditSegment();
-                        }
-                      }}
-                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white dark:bg-zinc-900 border border-teal-500/50 dark:border-emerald-500/50 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600/30 text-slate-900 dark:text-zinc-100"
-                    />
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-zinc-300">
-                        <span className="inline-flex items-center gap-1 bg-slate-100 dark:bg-zinc-800 px-1.5 py-0.5 rounded">
-                          <span>{labels.timingStartLabel}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onEditingStartChange((v) =>
-                                Math.max(0, Number((v - 0.2).toFixed(3)))
-                              )
-                            }
-                            className="px-1 font-bold hover:text-teal-700 cursor-pointer"
-                          >
-                            -
-                          </button>
-                          <span className="font-mono tabular-nums font-medium">
-                            {editingStartSec.toFixed(1)}s
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onEditingStartChange((v) =>
-                                Math.min(editingEndSec - 0.2, Number((v + 0.2).toFixed(3)))
-                              )
-                            }
-                            className="px-1 font-bold hover:text-teal-700 cursor-pointer"
-                          >
-                            +
-                          </button>
-                        </span>
-
-                        <span className="inline-flex items-center gap-1 bg-slate-100 dark:bg-zinc-800 px-1.5 py-0.5 rounded">
-                          <span>{labels.timingEndLabel}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onEditingEndChange((v) =>
-                                Math.max(editingStartSec + 0.2, Number((v - 0.2).toFixed(3)))
-                              )
-                            }
-                            className="px-1 font-bold hover:text-teal-700 cursor-pointer"
-                          >
-                            -
-                          </button>
-                          <span className="font-mono tabular-nums font-medium">
-                            {editingEndSec.toFixed(1)}s
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onEditingEndChange((v) => Number((v + 0.2).toFixed(3)))
-                            }
-                            className="px-1 font-bold hover:text-teal-700 cursor-pointer"
-                          >
-                            +
-                          </button>
-                        </span>
-
-                        <button
-                          type="button"
-                          onClick={onAlignEditingToPlayhead}
-                          className="px-2 py-0.5 text-[10px] font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800 rounded whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {labels.alignNowBtn}
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => onSaveEditSegment(seg.id)}
-                          className="px-2.5 py-1 text-[11px] font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 rounded whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {labels.saveSegmentBtn}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onCancelEditSegment}
-                          className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-zinc-300 bg-slate-200 dark:bg-zinc-800 hover:bg-slate-300 dark:hover:bg-zinc-700 rounded whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {labels.cancelEditBtn}
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={commitEdit}
+                        className="inline-flex items-center gap-1 rounded bg-teal-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-teal-500"
+                      >
+                        <Check className="h-3 w-3" />
+                        <span>{isAr ? "حفظ" : "Save"}</span>
+                      </button>
                     </div>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onJumpToSegment(seg)}
-                    className="w-full text-start cursor-pointer"
-                  >
-                    <p
-                      dir={rowDir}
-                      className={`text-sm leading-relaxed whitespace-pre-line ${
-                        isActive
-                          ? "font-semibold text-slate-900 dark:text-zinc-50"
-                          : "font-medium text-slate-800 dark:text-zinc-200"
-                      }`}
-                    >
-                      {rowText}
-                    </p>
-
-                    {canShowOriginalForSegment(seg) && (
-                      <p
-                        dir={rowOrigDir}
-                        className="mt-1 text-xs text-slate-500 dark:text-zinc-400 leading-relaxed whitespace-pre-line"
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onJumpToSegment(seg)}
+                        className={`font-mono text-[11px] tabular-nums transition ${
+                          isActive
+                            ? "font-semibold text-teal-700 dark:text-teal-300"
+                            : "text-slate-500 hover:text-teal-600 dark:text-slate-400 dark:hover:text-teal-300"
+                        }`}
                       >
-                        {seg.originalText}
-                      </p>
-                    )}
-                  </button>
-                )}
+                        {formatVideoClock(seg.startSec, true)} → {formatVideoClock(seg.endSec, true)}
+                      </button>
 
-                {isActive && (
-                  <div className="mt-2 h-1 w-full bg-teal-200/60 dark:bg-emerald-950 rounded-full overflow-hidden">
-                    <div
-                      ref={activeRowProgressBarRef}
-                      className="h-full w-full bg-teal-600 dark:bg-emerald-400 will-change-transform"
-                      style={{
-                        transformOrigin: rowDir === "rtl" ? "right center" : "left center",
-                      }}
-                    />
+                      <div className="flex items-center gap-0.5 opacity-80 transition group-hover:opacity-100">
+                        {needsReview && !seg.isImported && (
+                          <button
+                            type="button"
+                            onClick={() => onRepairSingleSegment(seg)}
+                            title={isAr ? "إعادة ترجمة السطر" : "Repair cue"}
+                            className="rounded p-1 text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => startEdit(seg)}
+                          title={isAr ? "تعديل" : "Edit"}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSegment(seg.id)}
+                          title={isAr ? "حذف" : "Delete"}
+                          className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onJumpToSegment(seg)}
+                      className="text-start"
+                    >
+                      <div
+                        dir={detectTextDirection(seg.translatedText || seg.originalText)}
+                        className={`whitespace-pre-line text-sm leading-relaxed ${
+                          needsReview
+                            ? "text-rose-700 dark:text-rose-300"
+                            : "text-slate-900 dark:text-slate-100"
+                        }`}
+                      >
+                        {seg.translatedText || (
+                          <span className="italic text-slate-400">
+                            {isAr ? "بدون ترجمة" : "No translation"}
+                          </span>
+                        )}
+                      </div>
+                      {seg.originalText && (
+                        <div
+                          dir={detectTextDirection(seg.originalText)}
+                          className="mt-0.5 whitespace-pre-line text-xs text-slate-500 dark:text-slate-400"
+                        >
+                          {seg.originalText}
+                        </div>
+                      )}
+                    </button>
                   </div>
                 )}
               </div>
@@ -704,43 +467,58 @@ export function TranscriptPanel({
         )}
       </div>
 
-      {/* Footer Export & Studio Handoff Dock */}
-      {segments.length > 0 && (
-        <div className="px-4 py-3 border-t border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] tabular-nums text-slate-500 dark:text-zinc-400">
-            {segments.length} · {labels.segmentsCountLabel}
-          </span>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {activeVideoSrc && !hasCorsIssue && (
-              <button
-                type="button"
-                onClick={onExportVideo}
-                disabled={isExportingVideo}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {isExportingVideo ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Download className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {isExportingVideo ? labels.exportingBtn : labels.downloadVideoBtn}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onSendToStudio}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 dark:text-emerald-300 bg-teal-50 dark:bg-emerald-950/60 hover:bg-teal-100 dark:hover:bg-emerald-900/60 border border-teal-200 dark:border-emerald-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>{labels.sendToStudioBtn}</span>
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Export Dock */}
+      <div className="grid grid-cols-2 gap-1.5 border-t border-slate-200 bg-slate-50/70 p-2.5 sm:grid-cols-5 dark:border-slate-800 dark:bg-slate-950/60">
+        <button
+          type="button"
+          disabled={!segments.length}
+          onClick={onExportTxt}
+          className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          <Download className="h-3.5 w-3.5" />
+          <span>TXT</span>
+        </button>
+        <button
+          type="button"
+          disabled={!segments.length}
+          onClick={onExportSrt}
+          className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          <FileDown className="h-3.5 w-3.5" />
+          <span>SRT</span>
+        </button>
+        <button
+          type="button"
+          disabled={!segments.length}
+          onClick={onExportVtt}
+          className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          <FileDown className="h-3.5 w-3.5" />
+          <span>VTT</span>
+        </button>
+        <button
+          type="button"
+          disabled={!segments.length || !hasVideo || isExportingVideo}
+          onClick={onExportVideo}
+          className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg bg-teal-600 px-2 py-1.5 text-[11px] font-semibold text-white transition hover:bg-teal-500 disabled:opacity-40 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400"
+        >
+          {isExportingVideo ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          <span>{isAr ? "تصدير" : "Video"}</span>
+        </button>
+        <button
+          type="button"
+          disabled={!segments.length}
+          onClick={onDubInStudio}
+          className="inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+        >
+          <Mic className="h-3.5 w-3.5" />
+          <span>{isAr ? "دبلجة" : "Dub"}</span>
+        </button>
+      </div>
     </div>
   );
-}
+};
