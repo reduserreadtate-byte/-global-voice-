@@ -31,6 +31,12 @@ export declare function sendJson(
 
 export declare function sendRouteError(res: ServerResponse, err: unknown): void;
 
+export declare function allowApiRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  now?: number
+): boolean;
+
 export declare function createRequestAbortController(
   res: ServerResponse
 ): AbortController;

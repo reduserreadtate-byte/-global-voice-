@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  allowApiRequest,
   createRequestAbortController,
   normalizeEmotionId,
   normalizeLanguageId,
@@ -19,6 +20,8 @@ export default async function handler(
     sendJson(res, 405, { error: "Method not allowed", code: "API_ERROR" });
     return;
   }
+
+  if (!allowApiRequest(req, res)) return;
 
   const controller = createRequestAbortController(res);
   try {

@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from "express
 import fs from "node:fs";
 import path from "node:path";
 import {
+  allowApiRequest,
   analyzeHighAccuracyVideoServer,
   createRequestAbortController,
   normalizeEmotionId,
@@ -26,6 +27,10 @@ const PORT = Number(process.env.PORT) || 3000;
 async function startServer() {
   const app = express();
   app.set("trust proxy", 1);
+  // Runs before body parsing so refused requests cost almost nothing
+  app.use("/api/gemini", (req: Request, res: Response, next: NextFunction) => {
+    if (allowApiRequest(req, res)) next();
+  });
   app.use(express.json({ limit: "12mb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {

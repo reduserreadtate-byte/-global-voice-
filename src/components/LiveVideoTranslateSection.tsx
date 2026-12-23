@@ -92,10 +92,10 @@ type LiveStatus =
 type CorsIssueKind = "youtube_host" | "cors_blocked" | null;
 
 const OTHER_LANGUAGE_ID = "__other__";
-const MIN_SILENCE_FLUSH_SEC = 2.8;
-const SOFT_PAUSE_TARGET_SEC = 5.5;
-const MAX_LIVE_BATCH_SEC = 9.5;
-const MAX_BUFFER_HOLD_SEC = 14;
+const MIN_SILENCE_FLUSH_SEC = 5;
+const SOFT_PAUSE_TARGET_SEC = 8.5;
+const MAX_LIVE_BATCH_SEC = 14;
+const MAX_BUFFER_HOLD_SEC = 18;
 const SILENCE_TAIL_TRIGGER_SEC = 0.36;
 const SILENCE_PEAK_THRESHOLD = 0.011;
 const SILENCE_RMS_THRESHOLD = 0.0038;
@@ -110,7 +110,7 @@ export function LiveVideoTranslateSection({
   const t = UI_COPY[uiLang];
 
   const [sourceMode, setSourceMode] = useState<VideoSourceMode>("local");
-  const [translationMode, setTranslationMode] = useState<TranslationMode>("live");
+  const [translationMode, setTranslationMode] = useState<TranslationMode>("high_accuracy");
   const [selectedLangId, setSelectedLangId] = useState<string>(() => {
     const match = COMPREHENSIVE_TRANSLATION_LANGUAGES.find(
       (l) => l.studioLangId === defaultTargetLanguage || l.id === defaultTargetLanguage

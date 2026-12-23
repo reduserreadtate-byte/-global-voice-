@@ -1,20 +1,23 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# استوديو الصوت العالمي
 
-# Run and deploy your AI Studio app
+تطبيق لتحويل النص إلى كلام بعدة لغات، مع تفريغ الصوت وترجمة صوت الفيديو وحرق الترجمة عليه.
 
-This contains everything you need to run your app locally.
+## التشغيل محلياً
 
-View your app in AI Studio: https://ai.studio/apps/07e11d6f-5a92-4b67-9d98-bdea0d7b1662
+المتطلبات: Node.js 22.18 أو أحدث، ومفتاح Gemini API.
 
-## Run Locally
+1. `npm install`
+2. انسخ `.env.example` إلى `.env` وضع المفتاح في `GEMINI_API_KEY`
+3. `npm run dev` ثم افتح http://localhost:3000
 
-**Prerequisites:**  Node.js
+## النشر على Vercel
 
+أضف المتغير `GEMINI_API_KEY` في إعدادات المشروع. مهلة دوال API مضبوطة في `vercel.json`.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## حدود الطلبات
+
+لكل عنوان IP حد افتراضي 40 طلباً في الدقيقة و1000 في اليوم، ويمكن تغييره بالمتغيرين
+`RATE_LIMIT_PER_MINUTE` و`RATE_LIMIT_PER_DAY`.
+
+العداد محفوظ في الذاكرة، فيُصفَّر عند إعادة التشغيل، ولا يُشارك بين نسخ الخادم.
+للحماية الصارمة استخدم جدار Vercel أو مخزناً مشتركاً.

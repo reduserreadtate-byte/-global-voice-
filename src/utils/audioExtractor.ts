@@ -162,32 +162,15 @@ function connectSpeechClarityChain(
   highpass.frequency.value = 85;
   highpass.Q.value = 0.707;
 
-  // Gently boost vocal presence & consonant clarity around 2.8kHz
-  const presence = ctx.createBiquadFilter();
-  presence.type = "peaking";
-  presence.frequency.value = 2800;
-  presence.Q.value = 0.9;
-  presence.gain.value = 2.8;
-
   // Anti-alias / tame upper hiss safely below Nyquist
   const lowpass = ctx.createBiquadFilter();
   lowpass.type = "lowpass";
   lowpass.frequency.value = Math.min(14000, Math.max(7200, targetSampleRate * 0.45));
   lowpass.Q.value = 0.707;
 
-  // Gentle leveling so distant / soft speech stays intelligible alongside louder phrases
-  const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.value = -24;
-  compressor.knee.value = 12;
-  compressor.ratio.value = 3.5;
-  compressor.attack.value = 0.005;
-  compressor.release.value = 0.18;
-
   source.connect(highpass);
-  highpass.connect(presence);
-  presence.connect(lowpass);
-  lowpass.connect(compressor);
-  return compressor;
+  highpass.connect(lowpass);
+  return lowpass;
 }
 
 function normalizeAudioChannelsPeak(

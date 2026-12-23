@@ -847,6 +847,71 @@ export function sendRouteError(res, err) {
   sendJson(res, 500, { error: message, code: "API_ERROR" });
 }
 
+// Per-client request limits that protect the Gemini key's quota.
+// Counters live in memory: on serverless hosts each instance counts separately.
+const rateBuckets = new Map();
+const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
+
+function clientKey(req) {
+  // req.ip is set by Express; on Vercel the platform sets the forwarding headers
+  const forwarded = req.headers["x-real-ip"] || req.headers["x-forwarded-for"];
+  return req.ip || String(forwarded || "").split(",")[0].trim() || req.socket?.remoteAddress || "unknown";
+}
+
+/** Returns true if the request may proceed; otherwise sends the error reply. */
+export function allowApiRequest(req, res, now = Date.now()) {
+  // Browsers label requests made by other websites; refuse those
+  if (req.headers["sec-fetch-site"] === "cross-site") {
+    sendJson(res, 403, { error: "Cross-site requests are not allowed.", code: "API_ERROR" });
+    return false;
+  }
+
+  const perMinute = Number(process.env.RATE_LIMIT_PER_MINUTE) || 40;
+  const perDay = Number(process.env.RATE_LIMIT_PER_DAY) || 1000;
+
+  if (rateBuckets.size > 5000) {
+    for (const [key, b] of rateBuckets) {
+      if (now - b.dayStart >= DAY_MS) rateBuckets.delete(key);
+    }
+    // Hard cap on memory: drop the oldest entries
+    for (const key of rateBuckets.keys()) {
+      if (rateBuckets.size <= 5000) break;
+      rateBuckets.delete(key);
+    }
+  }
+
+  const key = clientKey(req);
+  let bucket = rateBuckets.get(key);
+  if (!bucket || now - bucket.dayStart >= DAY_MS) {
+    bucket = { minuteStart: now, minuteCount: 0, dayStart: now, dayCount: 0 };
+    rateBuckets.set(key, bucket);
+  }
+  if (now - bucket.minuteStart >= MINUTE_MS) {
+    bucket.minuteStart = now;
+    bucket.minuteCount = 0;
+  }
+
+  const overDay = bucket.dayCount >= perDay;
+  if (overDay || bucket.minuteCount >= perMinute) {
+    const waitMs = overDay ? bucket.dayStart + DAY_MS - now : bucket.minuteStart + MINUTE_MS - now;
+    const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+    res.setHeader("Retry-After", String(waitSec));
+    sendJson(res, 429, {
+      error: overDay
+        ? "Daily request limit reached. Please try again tomorrow."
+        : "Too many requests. Please wait a moment and try again.",
+      code: "QUOTA_EXCEEDED",
+      retryAfter: `${waitSec}s`,
+    });
+    return false;
+  }
+
+  bucket.minuteCount += 1;
+  bucket.dayCount += 1;
+  return true;
+}
+
 export function createRequestAbortController(res) {
   const controller = new AbortController();
   res.on("close", () => {
@@ -2274,6 +2339,82 @@ async function ensureTranslatedSegmentsMatchTargetLanguage({
   }
 }
 
+/**
+ * Second listening pass: checks a draft transcript against the audio and fixes
+ * misheard or invented words. Returns a Map of line index -> corrected text
+ * ("" means the line was not spoken). On any failure the draft is kept.
+ */
+export async function verifyTranscriptWithAudio({ ai, mediaPart, lines, signal }) {
+  const corrections = new Map();
+  if (!lines.length) return corrections;
+  try {
+    const payload = lines.map((text, index) => ({ index, text }));
+    const response = await generateContentWithModelFallback({
+      ai,
+      signal,
+      buildRequest: (modelName) => ({
+        contents: {
+          parts: [
+            mediaPart,
+            {
+              text: `You are proofreading subtitles against the attached audio. Listen to the whole clip, then check every line of the draft below.
+- Correct words that were misheard, garbled, split or merged, and wrong names or numbers, using the surrounding context.
+- Keep the spoken language, dialect and wording. Do NOT translate, paraphrase, summarize or add content.
+- If a line was not spoken at all (invented from noise or music), return "" for it.
+- If a line is already correct, return it unchanged.
+Return exactly one entry for every index.
+
+Draft:
+${JSON.stringify(payload)}`,
+            },
+          ],
+        },
+        config: {
+          abortSignal: signal,
+          temperature: 0.1,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
+            : {}),
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              lines: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    index: { type: Type.NUMBER },
+                    text: { type: Type.STRING },
+                  },
+                  required: ["index", "text"],
+                },
+              },
+            },
+            required: ["lines"],
+          },
+        },
+      }),
+    });
+    const parsed = parseGeminiJsonResponse(response.text, {});
+    for (const row of Array.isArray(parsed.lines) ? parsed.lines : []) {
+      const draft = lines[row?.index];
+      if (draft === undefined || typeof row.text !== "string") continue;
+      const fixed = cleanExtractedSubtitleText(row.text);
+      // Reject rewrites that are far longer than what was heard
+      if (fixed.length > Math.max(80, draft.length * 2.2)) continue;
+      if (fixed !== draft) corrections.set(row.index, fixed);
+    }
+    // A reply that deletes most of the transcript is more likely a model error
+    const removed = [...corrections.values()].filter((t) => !t).length;
+    if (removed > lines.length / 2) return new Map();
+  } catch (err) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    console.warn("Transcript verification skipped:", err?.message || err);
+  }
+  return corrections;
+}
+
 export async function translateLiveVideoAudioServer(params) {
   try {
     const { ai } = getServerClients();
@@ -2362,8 +2503,9 @@ ${continuityRule}
         config: {
           abortSignal: params.signal,
           ...(modelName === "gemini-4-hydrogen"
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } }
             : {}),
+          temperature: 0.1,
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
@@ -2624,9 +2766,30 @@ ${
           });
         }
       }
+      const corrections = await verifyTranscriptWithAudio({
+        ai,
+        mediaPart,
+        lines: items.map((item) => item.originalText),
+        signal: params.signal,
+      });
+      const changed = [...corrections].filter(([, text]) => text);
+      if (changed.length > 0) {
+        const { translationsByKey } = await translateVideoSentencesWithHydrogen({
+          ai,
+          items: changed.map(([idx, text]) => ({ key: String(idx), text })),
+          targetLanguageLabel: params.targetLanguageLabel,
+          signal: params.signal,
+        });
+        for (const [idx, text] of changed) {
+          items[idx].originalText = text;
+          items[idx].translatedText =
+            translationsByKey.get(String(idx)) ?? items[idx].translatedText;
+        }
+      }
+
       const verifiedItems = await ensureTranslatedSegmentsMatchTargetLanguage({
         ai,
-        segments: items,
+        segments: items.filter((_, idx) => corrections.get(idx) !== ""),
         safeTarget,
         detectedSourceLanguage: detectedLang,
         signal: params.signal,
@@ -2682,10 +2845,20 @@ ${
       };
     }
 
+    const corrections = await verifyTranscriptWithAudio({
+      ai,
+      mediaPart,
+      lines: timedCues.map((cue) => cue.text),
+      signal: params.signal,
+    });
+    const checkedCues = timedCues
+      .map((cue, idx) => ({ ...cue, text: corrections.get(idx) ?? cue.text }))
+      .filter((cue) => cue.text);
+
     const { detectedSourceLanguage, translationsByKey, refinedOriginalsByKey } =
       await translateVideoSentencesWithHydrogen({
         ai,
-        items: timedCues.map((cue, idx) => ({
+        items: checkedCues.map((cue, idx) => ({
           key: String(idx),
           text: cue.text,
         })),
@@ -2695,7 +2868,7 @@ ${
 
     return {
       detectedSourceLanguage,
-      segments: timedCues.map((cue, idx) => {
+      segments: checkedCues.map((cue, idx) => {
         const refinedOrig = refinedOriginalsByKey.get(String(idx)) ?? cue.text;
         return {
           startSec: cue.startSec,
